@@ -8,8 +8,8 @@ A one-screen Android launcher on a black background.
 |---|---|
 | Top | [Living Sky](https://github.com/raulconchello/living-sky) widget |
 | Bottom | The 8 apps launched most in the last 7 days |
-| Right edge | A wheel of the open apps (used since boot, 24 hours at most), most recent at the centre. Drag to turn, tap to reopen, swipe right to hide it (Android does not let a launcher kill apps) |
-| Search bar | Tap it: it moves to the top and lists apps by name. Enter opens the first one |
+| Right edge | The apps of the recents screen, most recent at the centre. Drag to turn, tap to reopen, swipe right to close. Needs [Shizuku](https://github.com/thedjchi/Shizuku) running; empty without it |
+| Search bar | Tap it: it moves to the top and lists apps by name. Opens the app as soon as one match is left; Enter opens the first one |
 | Swipe right | Pulls in the AI page from the left and opens the last-used of Claude, ChatGPT, Gemini. Drift up or down during the swipe to pick another |
 | Swipe down | Opens the notifications |
 

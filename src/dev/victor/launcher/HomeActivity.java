@@ -11,7 +11,7 @@ import android.appwidget.AppWidgetProviderInfo;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.pm.LauncherActivityInfo;
 import android.content.pm.LauncherApps;
 import android.content.pm.ResolveInfo;
@@ -21,7 +21,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
-import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -43,12 +42,18 @@ import android.widget.ListView;
 import android.widget.TextView;
 import android.window.OnBackInvokedDispatcher;
 
+import rikka.shizuku.Shizuku;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.lang.reflect.Method;
 import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -84,6 +89,7 @@ public class HomeActivity extends Activity {
     private List<App> apps = new ArrayList<>();          // all launchable apps, sorted by name
     private boolean searching, bindAsked;
     private long closedAt; // last close from the wheel
+    private Map<String, List<Integer>> taskIds = new HashMap<>(); // package -> its recents tasks
 
     private AiSwipeLayout swipe;
     private ViewGroup content;
@@ -99,6 +105,14 @@ public class HomeActivity extends Activity {
     private AppWidgetManager widgets;
     private AppWidgetHost host;
     private AppWidgetHostView widgetView;
+
+    // Shizuku hands over its binder when it (or this app) starts; without it the wheel stays empty.
+    private final Shizuku.OnBinderReceivedListener onShizuku = () -> {
+        if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) reload();
+        else if (!Shizuku.shouldShowRequestPermissionRationale()) Shizuku.requestPermission(0); // not after "deny"
+    };
+    private final Shizuku.OnRequestPermissionResultListener onShizukuAnswer = (code, result) -> reload();
+    private final Shizuku.OnBinderDeadListener onShizukuDead = this::reload;
 
     private final BaseAdapter adapter = new BaseAdapter() {
         @Override public int getCount() { return results.size(); }
@@ -166,6 +180,10 @@ public class HomeActivity extends Activity {
         });
         usageHint.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
 
+        Shizuku.addBinderReceivedListenerSticky(onShizuku);
+        Shizuku.addRequestPermissionResultListener(onShizukuAnswer);
+        Shizuku.addBinderDeadListener(onShizukuDead);
+
         wheel.onOpen = this::launch;
         wheel.onClose = this::close;
         list.setAdapter(adapter);
@@ -183,7 +201,9 @@ public class HomeActivity extends Activity {
 
             @Override
             public void afterTextChanged(Editable s) {
-                if (searching) filter();
+                if (!searching) return;
+                filter();
+                if (results.size() == 1 && s.length() > 0) launch(results.get(0)); // only one match left: open it
             }
         });
 
@@ -214,6 +234,14 @@ public class HomeActivity extends Activity {
         TransitionManager.endTransitions(content); // or it would play on the way back
         host.stopListening();
         sendBroadcast(new Intent("dev.livingsky.RESET_CITY").setPackage("dev.livingsky")); // a picked city is temporary
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        Shizuku.removeBinderReceivedListener(onShizuku);
+        Shizuku.removeRequestPermissionResultListener(onShizukuAnswer);
+        Shizuku.removeBinderDeadListener(onShizukuDead);
     }
 
     @Override
@@ -314,27 +342,26 @@ public class HomeActivity extends Activity {
             all.sort(Comparator.comparing(a -> a.key));
             boolean usageAllowed = getSystemService(AppOpsManager.class).unsafeCheckOpNoThrow(
                     AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), getPackageName()) == AppOpsManager.MODE_ALLOWED;
+            List<App> top = usageAllowed ? mostLaunched(byPackage) : null;
+            Map<String, List<Integer>> tasks = recents();
             List<App> open = new ArrayList<>();
-            List<App> top = usageAllowed ? usage(byPackage, open) : null;
+            for (String pkg : tasks.keySet()) if (byPackage.containsKey(pkg)) open.add(byPackage.get(pkg));
             runOnUiThread(() -> {
                 apps = all;
                 showTop(top);
-                if (closedAt < started) wheel.setApps(open); // else `open` predates a close: the wheel is right
+                if (closedAt < started) { // else `open` predates a close: the wheel is right
+                    taskIds = tasks;
+                    wheel.setApps(open);
+                }
                 if (searching) filter();
             });
         });
     }
 
-    /**
-     * One pass over the last 7 days of usage events. Returns the 8 packages with most launches (a launch = resumed
-     * after a different package) and fills `open`, most recent first: apps cannot read the recents list, so an app
-     * counts as open if it was in the foreground since boot (24 hours at most) and not closed from the wheel since.
-     */
-    private List<App> usage(Map<String, App> byPackage, List<App> open) {
+    /** The 8 packages with most launches in the last 7 days (a launch = resumed after a different package). */
+    private List<App> mostLaunched(Map<String, App> byPackage) {
         Map<String, Integer> count = new HashMap<>();
-        Map<String, Long> used = new HashMap<>(); // last time in the foreground
         long now = System.currentTimeMillis();
-        long since = now - Math.min(SystemClock.elapsedRealtime(), 86_400_000L);
         UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(now - 7 * 86_400_000L, now);
         UsageEvents.Event e = new UsageEvents.Event();
         String last = null;
@@ -343,29 +370,54 @@ public class HomeActivity extends Activity {
             String pkg = e.getPackageName();
             if (!pkg.equals(last)) count.merge(pkg, 1, Integer::sum);
             last = pkg;
-            if (e.getTimeStamp() >= since) used.put(pkg, e.getTimeStamp());
         }
         count.keySet().retainAll(byPackage.keySet());
         count.keySet().removeAll(Arrays.asList(AiSwipeLayout.PACKAGES));
-        used.keySet().retainAll(byPackage.keySet());
         // Other launchers are resumed on every Home press or recents (priority < 0 is Settings' fallback home).
         for (ResolveInfo r : getPackageManager().queryIntentActivities(
                 new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)) {
-            if (r.priority < 0) continue;
-            count.remove(r.activityInfo.packageName);
-            used.remove(r.activityInfo.packageName);
+            if (r.priority >= 0) count.remove(r.activityInfo.packageName);
         }
-        SharedPreferences closed = getSharedPreferences("closed", MODE_PRIVATE);
-        used.entrySet().removeIf(u -> closed.getLong(u.getKey(), 0) >= u.getValue());
-        List<String> recent = new ArrayList<>(used.keySet());
-        recent.sort(Comparator.comparing((String p) -> -used.get(p)));
-        for (String pkg : recent) open.add(byPackage.get(pkg));
-
         List<String> ranked = new ArrayList<>(count.keySet());
         ranked.sort(Comparator.comparing((String p) -> -count.get(p)).thenComparing(Comparator.<String>naturalOrder()));
         List<App> top = new ArrayList<>();
         for (String pkg : ranked.subList(0, Math.min(8, ranked.size()))) top.add(byPackage.get(pkg));
         return top;
+    }
+
+    /** The recents screen's tasks by package, most recent first; empty without Shizuku. */
+    private Map<String, List<Integer>> recents() {
+        Map<String, List<Integer>> tasks = new LinkedHashMap<>();
+        try {
+            for (String line : shell("list")) {
+                String[] f = line.split(" ");
+                tasks.computeIfAbsent(f[1], k -> new ArrayList<>()).add(Integer.parseInt(f[0]));
+            }
+        } catch (Exception e) {
+            tasks.clear();
+        }
+        return tasks;
+    }
+
+    /**
+     * Runs {@link Tasks} as the shell user through Shizuku and returns its output lines. Throws when Shizuku is not
+     * running or not allowed. Shizuku 13 made newProcess private; it is still the simplest way to run a command.
+     */
+    private List<String> shell(String... args) throws Exception {
+        if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            throw new IllegalStateException("no Shizuku");
+        }
+        Method newProcess = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
+        newProcess.setAccessible(true);
+        String cmd = "CLASSPATH=" + getApplicationInfo().sourceDir + " app_process /system/bin "
+                + Tasks.class.getName() + " " + String.join(" ", args);
+        java.lang.Process p = (java.lang.Process) newProcess.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+        List<String> lines = new ArrayList<>();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+            for (String line; (line = r.readLine()) != null; ) lines.add(line);
+        }
+        p.waitFor();
+        return lines;
     }
 
     /** 2 rows x 4 icons; null = no usage access, show the hint instead. */
@@ -400,10 +452,19 @@ public class HomeActivity extends Activity {
         closeSearch();
     }
 
-    /** Keeps the app out of the wheel until it is used again (Android 14+ lets no app kill another). */
+    /** Removes the app's tasks from the recents list, as swiping them away there does. */
     private void close(App a) {
         closedAt = System.currentTimeMillis();
-        getSharedPreferences("closed", MODE_PRIVATE).edit().putLong(a.component.getPackageName(), closedAt).apply();
+        List<Integer> ids = taskIds.remove(a.component.getPackageName());
+        if (ids == null) return;
+        StringBuilder args = new StringBuilder("remove");
+        for (int id : ids) args.append(' ').append(id);
+        io.execute(() -> {
+            try {
+                shell(args.toString());
+            } catch (Exception ignored) { // Shizuku stopped meanwhile: the next reload shows the truth
+            }
+        });
     }
 
     // ---- Search

@@ -39,10 +39,11 @@ mkdir -p build/gen build/classes build/dex
 
 # Compile + dex
 find src build/gen -name '*.java' > build/sources.txt
+LIBS=(libs/*.jar)   # Shizuku client (MIT), from Maven Central dev.rikka.shizuku:{api,provider,shared,aidl}:13.1.5
 javac -nowarn -Xlint:-options -encoding UTF-8 -source 8 -target 8 \
-  -bootclasspath "$JAR:$BT/core-lambda-stubs.jar" -d build/classes @build/sources.txt
+  -bootclasspath "$JAR:$BT/core-lambda-stubs.jar" -cp "$(IFS=:; echo "${LIBS[*]}")" -d build/classes @build/sources.txt
 jar cf build/classes.jar -C build/classes .
-"$BT/d8" --release --min-api 31 --lib "$JAR" --output build/dex build/classes.jar
+"$BT/d8" --release --min-api 31 --lib "$JAR" --output build/dex build/classes.jar "${LIBS[@]}"
 
 # Package + sign
 zip -q -j build/unsigned.apk build/dex/classes.dex

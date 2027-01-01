@@ -8,7 +8,8 @@
     <!-- swipe down opens the notification shade -->
     <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
 
-    <!-- swiping an app off the open-apps wheel closes it -->
+    <!-- Shizuku (shell access) lets the open-apps wheel read and close the recents list -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <queries>
         <intent>
@@ -41,5 +42,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <meta-data android:name="moe.shizuku.client.V3_SUPPORT" android:value="true" />
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="dev.victor.launcher.shizuku"
+            android:multiprocess="false"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
     </application>
 </manifest>
