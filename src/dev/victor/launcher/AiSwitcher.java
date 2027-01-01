@@ -28,8 +28,13 @@ import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedReader;
+import java.io.DataInputStream;
+import java.io.InputStreamReader;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -39,13 +44,14 @@ import java.util.Objects;
  * three apps above it to switch between them. An accessibility service, as that is the only way to see which app is
  * in front as it changes and to draw over it. Hidden while the keyboard is up, so it never covers keys.
  * The button and the apps are separate windows, so unfolding never resizes (and jolts) the button's.
+ * Swiping left anywhere in the AI app goes home (see readTouches).
  */
 public class AiSwitcher extends AccessibilityService {
     private static final int SIZE = 36, GAP = 10; // dp
 
     private final Map<ComponentName, Boolean> isActivity = new HashMap<>(); // window classes seen so far
     private WindowManager windows;
-    private View button, edge;
+    private View button;
     private LinearLayout apps;
     private String front; // the AI app in front, or null
     private String placed; // the app the button is placed for, null while hidden
@@ -57,6 +63,8 @@ public class AiSwitcher extends AccessibilityService {
     private ImageView cover;
     private String covered; // the app being opened under the cover, or null
     private long coverDeadline;
+    private volatile java.lang.Process touches; // the touchscreen, read as the shell user: see readTouches
+    private boolean watching;
 
     @Override
     protected void onServiceConnected() {
@@ -66,26 +74,6 @@ public class AiSwitcher extends AccessibilityService {
         windows = getSystemService(WindowManager.class);
         apps = new LinearLayout(this);
         apps.setOrientation(LinearLayout.VERTICAL);
-        // The middle of the right edge, where the system's back gesture gives way: swiping left from it goes home.
-        edge = new View(this);
-        edge.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) ->
-                v.setSystemGestureExclusionRects(Collections.singletonList(new Rect(0, 0, r - l, b - t))));
-        edge.setOnTouchListener(new View.OnTouchListener() {
-            private float downX;
-            private boolean gone;
-
-            @Override
-            public boolean onTouch(View v, MotionEvent e) {
-                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                    downX = e.getRawX();
-                    gone = false;
-                } else if (e.getActionMasked() == MotionEvent.ACTION_MOVE && !gone && downX - e.getRawX() > dp(40)) {
-                    gone = true;
-                    home();
-                }
-                return true;
-            }
-        });
         button = new SwapButton();
         button.setOnClickListener(v -> {
             if (expanded) collapse();
@@ -105,6 +93,7 @@ public class AiSwitcher extends AccessibilityService {
     @Override
     public boolean onUnbind(Intent intent) {
         running = null;
+        if (touches != null) touches.destroy();
         return super.onUnbind(intent);
     }
 
@@ -185,18 +174,78 @@ public class AiSwitcher extends AccessibilityService {
         collapse();
         if (want == null) {
             windows.removeView(button);
-            windows.removeView(edge);
-        } else if (placed == null) {
-            windows.addView(button, params(dp(SIZE), 0, WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH));
-            WindowManager.LayoutParams ep = new WindowManager.LayoutParams(dp(24), dp(200),
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-                    PixelFormat.TRANSLUCENT);
-            ep.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
-            ep.windowAnimations = 0;
-            windows.addView(edge, ep);
+        } else {
+            if (placed == null) windows.addView(button, params(dp(SIZE), 0, WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH));
+            watchTouches();
         }
         placed = want;
+    }
+
+    /** Starts reading the touchscreen, unless it is already: swiping left anywhere in an AI app goes home. */
+    private void watchTouches() {
+        if (watching) return;
+        watching = true;
+        Rect screen = windows.getMaximumWindowMetrics().getBounds();
+        int bottom = screen.height() - dp(48);
+        new Thread(() -> {
+            readTouches(screen.width(), screen.height(), bottom);
+            handler.post(() -> watching = false); // no Shizuku, or it stopped: tried again with the next AI app
+        }).start();
+    }
+
+    /**
+     * The apps still get every touch: it is only read, as the shell user (through Shizuku), from the touchscreen's
+     * device. A swipe counts once one finger has gone 35 % of the screen's width to the left, mostly sideways, from
+     * above the system's gesture bar (where a sideways swipe switches apps).
+     */
+    private void readTouches(int w, int h, int bottom) {
+        try {
+            String device = null, touchscreen = null;
+            float xMax = 0, yMax = 0;
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                    HomeActivity.shell("getevent -lp 2>/dev/null").getInputStream()))) {
+                for (String line; (line = r.readLine()) != null; ) {
+                    int max = line.indexOf(" max ");
+                    if (line.startsWith("add device")) device = line.substring(line.indexOf('/'));
+                    else if (line.contains("name:") && line.contains("touchscreen")) touchscreen = device;
+                    else if (max < 0 || touchscreen == null || !touchscreen.equals(device)) continue;
+                    else if (line.contains("ABS_MT_POSITION_X")) xMax = Float.parseFloat(line.substring(max + 5, line.indexOf(',', max)));
+                    else if (line.contains("ABS_MT_POSITION_Y")) yMax = Float.parseFloat(line.substring(max + 5, line.indexOf(',', max)));
+                }
+            }
+            if (touchscreen == null || xMax == 0 || yMax == 0) return;
+            touches = HomeActivity.shell("exec cat " + touchscreen);
+            DataInputStream in = new DataInputStream(new BufferedInputStream(touches.getInputStream()));
+            byte[] event = new byte[24]; // struct input_event: time, type, code, value
+            ByteBuffer b = ByteBuffer.wrap(event).order(ByteOrder.LITTLE_ENDIAN);
+            int x = 0, y = 0, x0 = -1, y0 = 0;
+            boolean down = false, counts = false;
+            while (true) {
+                in.readFully(event);
+                int type = b.getShort(16), code = b.getShort(18), value = b.getInt(20);
+                if (type == 3 && code == 0x35) x = value; // ABS_MT_POSITION_X
+                else if (type == 3 && code == 0x36) y = value; // ABS_MT_POSITION_Y
+                else if (type == 3 && code == 0x2f && value != 0) counts = false; // ABS_MT_SLOT: a second finger
+                else if (type == 1 && code == 0x14a) { // BTN_TOUCH
+                    down = value == 1;
+                    x0 = -1;
+                } else if (type == 0 && code == 0 && down) { // SYN_REPORT: the frame is complete
+                    if (x0 < 0) {
+                        x0 = x;
+                        y0 = y;
+                        counts = y * h / yMax < bottom;
+                    }
+                    float dx = (x0 - x) * w / xMax, dy = Math.abs(y - y0) * h / yMax;
+                    if (counts && dx > 0.35f * w && dy < dx / 2) {
+                        counts = false;
+                        handler.post(() -> {
+                            if (placed != null) home();
+                        });
+                    }
+                }
+            }
+        } catch (Exception ignored) { // no Shizuku, or the service stopped
+        }
     }
 
     /** Home slides in from the right and the AI app out to the left: the home screen is the page right of it. */
@@ -211,15 +260,15 @@ public class AiSwitcher extends AccessibilityService {
     public void onInterrupt() {
     }
 
-    /** A window at the screen's bottom right corner, raised by `above` dp. */
+    /** A window at the button's spot, raised by `above` dp: one more button in Claude's tab bar, the same in all three. */
     private WindowManager.LayoutParams params(int size, int above, int flags) {
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(size, size,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | flags,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.BOTTOM | Gravity.END;
-        lp.x = dp(4);
-        lp.y = dp(12 + above);
+        lp.x = dp(12);
+        lp.y = dp(38 + above);
         lp.windowAnimations = 0;
         return lp;
     }

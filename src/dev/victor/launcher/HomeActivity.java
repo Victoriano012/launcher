@@ -546,22 +546,28 @@ public class HomeActivity extends Activity {
     }
 
     /**
-     * Asks {@link Tasks}, kept running as the shell user through Shizuku (starting it takes a second), and returns
-     * its answer. Throws when Shizuku is not running or not allowed. Shizuku 13 made newProcess private; it is still
-     * the simplest way to run a command. Only on the io thread.
+     * Runs a command as the shell user through Shizuku. Throws when Shizuku is not running or not allowed. Shizuku 13
+     * made newProcess private; it is still the simplest way to run a command.
+     */
+    static java.lang.Process shell(String cmd) throws Exception {
+        if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            throw new IllegalStateException("no Shizuku");
+        }
+        Method newProcess = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
+        newProcess.setAccessible(true);
+        return (java.lang.Process) newProcess.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+    }
+
+    /**
+     * Asks {@link Tasks}, kept running as the shell user (starting it takes a second), and returns its answer. Throws
+     * when Shizuku is not running or not allowed. Only on the io thread.
      */
     private byte[] ask(String command) throws Exception {
         while (true) {
             boolean fresh = server == null;
             if (fresh) {
-                if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-                    throw new IllegalStateException("no Shizuku");
-                }
-                Method newProcess = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
-                newProcess.setAccessible(true);
-                String cmd = "CLASSPATH=" + getApplicationInfo().sourceDir + " exec app_process /system/bin "
-                        + Tasks.class.getName() + " 2>/dev/null";
-                server = (java.lang.Process) newProcess.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+                server = shell("CLASSPATH=" + getApplicationInfo().sourceDir + " exec app_process /system/bin "
+                        + Tasks.class.getName() + " 2>/dev/null");
                 toServer = new DataOutputStream(server.getOutputStream());
                 fromServer = new DataInputStream(new BufferedInputStream(server.getInputStream()));
             }
