@@ -23,7 +23,7 @@ import java.util.List;
  * may read and change the recents list. Reads one command per line and answers each with its length (4 bytes) and
  * its bytes: `list` gives "taskId package" lines per task of the recents screen, most recent first;
  * `snapshot <taskId>` the task's last frame as a JPEG (empty without one); `remove <taskId>...` closes tasks
- * (empty). Ends with its input, when the launcher goes.
+ * and `put <key> <value>` sets a secure setting (empty). Ends with its input, when the launcher goes.
  */
 public final class Tasks {
     public static void main(String[] args) throws Exception {
@@ -40,6 +40,9 @@ public final class Tasks {
                 if (a[0].equals("list")) answer = list(atm).getBytes();
                 else if (a[0].equals("snapshot")) answer = snapshot(atm, Integer.parseInt(a[1]));
                 else if (a[0].equals("remove")) remove(atm, a);
+                else if (a[0].equals("put")) { // a secure setting
+                    Runtime.getRuntime().exec(new String[]{"settings", "put", "secure", a[1], a.length > 2 ? a[2] : ""}).waitFor();
+                }
             } catch (Exception e) { // an empty answer
             }
             out.writeInt(answer.length);

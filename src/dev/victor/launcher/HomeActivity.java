@@ -35,6 +35,8 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.VelocityTracker;
+import android.view.animation.DecelerateInterpolator;
 import android.view.WindowInsets;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.BaseAdapter;
@@ -96,11 +98,11 @@ public class HomeActivity extends Activity {
     private java.lang.Process server; // Tasks, as the shell user; io thread only
     private DataOutputStream toServer;
     private DataInputStream fromServer;
+    private static boolean switcherRestarted;
     private final List<App> results = new ArrayList<>(); // rows of the search list
     private List<App> apps = new ArrayList<>();          // all launchable apps, sorted by name
     private boolean searching, bindAsked;
     private long closedAt; // last close from the wheel
-    private int dayPage;   // which 5 days the widget's strip shows
     private Map<String, List<Integer>> taskIds = new HashMap<>(); // package -> its recents tasks
 
     private AiSwipeLayout swipe;
@@ -242,7 +244,7 @@ public class HomeActivity extends Activity {
         TransitionManager.endTransitions(content); // or it would play on the way back
         host.stopListening();
         sendBroadcast(new Intent("dev.livingsky.RESET_CITY").setPackage("dev.livingsky")); // a picked city is temporary
-        if (dayPage != 0) showDays(0); // and so are later days
+        if (widgetView instanceof SkyView) ((SkyView) widgetView).firstDays(); // and so are later days
     }
 
     @Override
@@ -334,13 +336,16 @@ public class HomeActivity extends Activity {
     }
 
     /**
-     * The Living Sky widget's view. Widgets can't take swipes, so a horizontal swipe over its daily forecast strip
-     * is caught here and Living Sky is told which 5 days to show (page 0 = from today).
+     * The Living Sky widget's view. Widgets can't take swipes, so a horizontal swipe over its day strip (Living Sky's
+     * view of its pages side by side, clipped to the first) is caught here: the strip follows the finger to a page.
      */
     private class SkyView extends AppWidgetHostView {
         private final int slop = ViewConfiguration.get(HomeActivity.this).getScaledTouchSlop();
-        private float downX, downY;
-        private boolean inStrip, swiping;
+        private final DecelerateInterpolator ease = new DecelerateInterpolator();
+        private VelocityTracker velocity;
+        private float downX, downY, from;
+        private boolean swiping;
+        private View strip;
 
         SkyView(Context c) {
             super(c);
@@ -352,6 +357,24 @@ public class HomeActivity extends Activity {
             super.setPadding(0, 0, 0, 0);
         }
 
+        /** The strip's view, looked up each time: an update of Living Sky may change its id or replace it. */
+        private View strip() {
+            try {
+                String pkg = SKY.getPackageName();
+                int id = getPackageManager().getResourcesForApplication(pkg).getIdentifier("strip", "id", pkg);
+                return id == 0 ? null : findViewById(id);
+            } catch (PackageManager.NameNotFoundException e) {
+                return null;
+            }
+        }
+
+        void firstDays() {
+            View s = strip();
+            if (s == null) return;
+            s.animate().cancel();
+            s.setTranslationX(0);
+        }
+
         @Override
         public boolean onInterceptTouchEvent(MotionEvent e) {
             float density = getResources().getDisplayMetrics().density;
@@ -359,17 +382,24 @@ public class HomeActivity extends Activity {
                 downX = e.getX();
                 downY = e.getY();
                 swiping = false;
-                inStrip = e.getX() / density < STRIP_X1 && e.getY() / density > STRIP_Y0;
+                strip = e.getX() / density < STRIP_X1 && e.getY() / density > STRIP_Y0 ? strip() : null;
+                if (strip != null) {
+                    strip.animate().cancel();
+                    from = strip.getTranslationX();
+                }
                 // The hourly column scrolls itself, even on a flick too fast for its list to claim in time; past
-                // page 0 a swipe right on the strip pages back. Neither opens the shade or the AI app.
-                if (e.getX() / density >= STRIP_X1 || inStrip && dayPage > 0) {
+                // the first page a swipe right on the strip slides back. Neither opens the shade or the AI app.
+                if (e.getX() / density >= STRIP_X1 || strip != null && from < 0) {
                     getParent().requestDisallowInterceptTouchEvent(true);
                 }
-            } else if (e.getActionMasked() == MotionEvent.ACTION_MOVE && inStrip) {
+            } else if (e.getActionMasked() == MotionEvent.ACTION_MOVE && strip != null && !swiping) {
                 float dx = e.getX() - downX;
                 if (Math.abs(dx) > slop && Math.abs(dx) > 2 * Math.abs(e.getY() - downY)
-                        && (dx < 0 ? dayPage < DAY_PAGES - 1 : dayPage > 0)) {
+                        && (dx < 0 ? from > -last() : from < 0)) {
                     swiping = true;
+                    downX = e.getX(); // the strip moves from here: no jump
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                    velocity = VelocityTracker.obtain();
                 }
             }
             return swiping;
@@ -378,17 +408,28 @@ public class HomeActivity extends Activity {
         @Override
         public boolean onTouchEvent(MotionEvent e) {
             if (!swiping) return super.onTouchEvent(e);
-            if (e.getActionMasked() == MotionEvent.ACTION_UP) {
-                showDays(dayPage + (e.getX() < downX ? 1 : -1));
+            velocity.addMovement(e);
+            float page = strip.getWidth() / (float) DAY_PAGES;
+            float x = Math.max(-last(), Math.min(0, from + e.getX() - downX));
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_MOVE) strip.setTranslationX(x);
+            else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                // a flick goes on to the next page its way; else the nearest page
+                velocity.computeCurrentVelocity(1000);
+                float v = velocity.getXVelocity(), at = -x / page;
+                velocity.recycle();
                 swiping = false;
+                int to = Math.abs(v) > 400 * getResources().getDisplayMetrics().density
+                        ? (int) (v < 0 ? Math.ceil(at) : Math.floor(at)) : Math.round(at);
+                strip.animate().translationX(-to * page).setDuration(220).setInterpolator(ease);
             }
             return true;
         }
-    }
 
-    private void showDays(int page) {
-        dayPage = page;
-        sendBroadcast(new Intent("dev.livingsky.DAYS").setPackage(SKY.getPackageName()).putExtra("page", page));
+        /** How far the strip slides: to its last page. */
+        private float last() {
+            return strip.getWidth() * (DAY_PAGES - 1f) / DAY_PAGES;
+        }
     }
 
     // ---- Apps
@@ -431,7 +472,26 @@ public class HomeActivity extends Activity {
                 }
                 if (searching) filter();
             });
+            restartSwitcher();
         });
+    }
+
+    /**
+     * An update of this app leaves the AI switcher stopped ("crashed") though still on in Settings, until it is turned
+     * off and on: done here as the shell user, once a start of this app.
+     */
+    private void restartSwitcher() {
+        String me = new ComponentName(this, AiSwitcher.class).flattenToString();
+        String on = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        if (switcherRestarted || AiSwitcher.running != null || on == null) return;
+        List<String> others = new ArrayList<>(Arrays.asList(on.split(":")));
+        if (!others.remove(me)) return;
+        try {
+            ask("put enabled_accessibility_services " + String.join(":", others));
+            ask("put enabled_accessibility_services " + on);
+            switcherRestarted = true;
+        } catch (Exception ignored) { // no Shizuku
+        }
     }
 
     /** The 8 packages with most launches in the last 7 days (a launch = resumed after a different package). */

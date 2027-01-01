@@ -186,20 +186,15 @@ public class AiSwitcher extends AccessibilityService {
         if (want == null) {
             windows.removeView(button);
             windows.removeView(edge);
-        } else {
-            WindowManager.LayoutParams lp = params(dp(SIZE), 0, WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH, want);
-            if (placed != null) {
-                windows.updateViewLayout(button, lp);
-            } else {
-                windows.addView(button, lp);
-                WindowManager.LayoutParams ep = new WindowManager.LayoutParams(dp(24), dp(200),
-                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-                        PixelFormat.TRANSLUCENT);
-                ep.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
-                ep.windowAnimations = 0;
-                windows.addView(edge, ep);
-            }
+        } else if (placed == null) {
+            windows.addView(button, params(dp(SIZE), 0, WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH));
+            WindowManager.LayoutParams ep = new WindowManager.LayoutParams(dp(24), dp(200),
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT);
+            ep.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+            ep.windowAnimations = 0;
+            windows.addView(edge, ep);
         }
         placed = want;
     }
@@ -216,21 +211,15 @@ public class AiSwitcher extends AccessibilityService {
     public void onInterrupt() {
     }
 
-    /**
-     * A window at the app's spot, raised by `above` dp. The spot (dp from the screen's bottom right to the button's
-     * edge) makes the button one more in Claude's and ChatGPT's tab bars; Gemini has none, so it goes below the end
-     * of its message bar.
-     */
-    private WindowManager.LayoutParams params(int size, int above, int flags, String app) {
-        int[] spot = app.equals("com.anthropic.claude") ? new int[]{12, 38}
-                : app.equals("com.openai.chatgpt") ? new int[]{12, 27} : new int[]{4, 12};
+    /** A window at the screen's bottom right corner, raised by `above` dp. */
+    private WindowManager.LayoutParams params(int size, int above, int flags) {
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(size, size,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | flags,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.BOTTOM | Gravity.END;
-        lp.x = dp(spot[0]);
-        lp.y = dp(spot[1] + above);
+        lp.x = dp(4);
+        lp.y = dp(12 + above);
         lp.windowAnimations = 0;
         return lp;
     }
@@ -275,7 +264,7 @@ public class AiSwitcher extends AccessibilityService {
             lp.bottomMargin = dp(GAP);
             apps.addView(icon, lp);
         }
-        WindowManager.LayoutParams lp = params(WindowManager.LayoutParams.WRAP_CONTENT, SIZE, 0, front);
+        WindowManager.LayoutParams lp = params(WindowManager.LayoutParams.WRAP_CONTENT, SIZE, 0);
         windows.addView(apps, lp);
         expanded = true;
     }
