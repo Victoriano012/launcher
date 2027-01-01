@@ -28,7 +28,7 @@ import java.util.Map;
  * The button and the apps are separate windows, so unfolding never resizes (and jolts) the button's.
  */
 public class AiSwitcher extends AccessibilityService {
-    private static final int SIZE = 40, BOTTOM = 12, GAP = 10; // dp
+    private static final int SIZE = 36, BOTTOM = 12, GAP = 10; // dp
 
     private final Map<ComponentName, Boolean> isActivity = new HashMap<>(); // window classes seen so far
     private WindowManager windows;
@@ -93,7 +93,7 @@ public class AiSwitcher extends AccessibilityService {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | flags,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.BOTTOM | Gravity.END;
-        lp.x = dp(8);
+        lp.x = dp(4); // clear of Gemini's message bar, the widest
         lp.y = y;
         lp.windowAnimations = 0;
         return lp;

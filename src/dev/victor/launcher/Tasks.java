@@ -39,14 +39,15 @@ public final class Tasks {
 
     /**
      * Writes the task's last frame, the picture the recents screen shows, as a JPEG. Android 17 moved it to a
-     * snapshot manager (task, 0, 1 = high resolution); before, getTaskSnapshot's trailing booleans changed across
+     * snapshot manager (task, 0, 1 = high / 2 = low resolution); before, getTaskSnapshot's trailing booleans changed across
      * versions: the first is always isLowResolution, any later one takeSnapshotIfNeeded.
      */
     private static void snapshot(Object atm, int taskId) throws Exception {
         Object shot = null;
         try {
             Object sm = atm.getClass().getMethod("getTaskSnapshotManager").invoke(atm);
-            shot = sm.getClass().getMethod("getTaskSnapshot", int.class, long.class, int.class).invoke(sm, taskId, 0L, 1);
+            Method get = sm.getClass().getMethod("getTaskSnapshot", int.class, long.class, int.class);
+            for (int res = 1; res <= 2 && shot == null; res++) shot = get.invoke(sm, taskId, 0L, res); // high, else low
         } catch (NoSuchMethodException e) {
             for (Method m : atm.getClass().getMethods()) {
                 if (!m.getName().equals("getTaskSnapshot") || m.getParameterTypes()[0] != int.class) continue;
@@ -58,9 +59,16 @@ public final class Tasks {
             }
         }
         if (shot == null) return;
-        HardwareBuffer buffer = (HardwareBuffer) shot.getClass().getMethod("getHardwareBuffer").invoke(shot);
-        ColorSpace space = (ColorSpace) shot.getClass().getMethod("getColorSpace").invoke(shot);
-        Bitmap.wrapHardwareBuffer(buffer, space).compress(Bitmap.CompressFormat.JPEG, 85, System.out);
+        Bitmap frame;
+        try { // Android 17 no longer hands out the buffer itself
+            frame = (Bitmap) shot.getClass().getMethod("wrapToBitmap").invoke(shot);
+        } catch (NoSuchMethodException e) {
+            HardwareBuffer buffer = (HardwareBuffer) shot.getClass().getMethod("getHardwareBuffer").invoke(shot);
+            ColorSpace space = (ColorSpace) shot.getClass().getMethod("getColorSpace").invoke(shot);
+            frame = Bitmap.wrapHardwareBuffer(buffer, space);
+        }
+        if (frame == null) return;
+        frame.compress(Bitmap.CompressFormat.JPEG, 85, System.out);
         System.out.flush();
     }
 }
