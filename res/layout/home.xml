@@ -38,11 +38,20 @@
                 android:visibility="gone" />
         </FrameLayout>
 
-        <Space
+        <FrameLayout
             android:id="@+id/spacer"
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_weight="1" />
+            android:layout_weight="1">
+
+            <!-- Open apps; only touches on its icons are taken -->
+            <dev.victor.launcher.OpenAppsWheel
+                android:id="@+id/wheel"
+                android:layout_width="96dp"
+                android:layout_height="match_parent"
+                android:layout_gravity="right"
+                android:visibility="gone" />
+        </FrameLayout>
 
         <EditText
             android:id="@+id/search"

@@ -8,6 +8,8 @@
     <!-- swipe down opens the notification shade -->
     <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
 
+    <!-- swiping an app off the open-apps wheel closes it -->
+
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />

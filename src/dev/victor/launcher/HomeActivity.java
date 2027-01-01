@@ -9,7 +9,9 @@ import android.appwidget.AppWidgetHostView;
 import android.appwidget.AppWidgetManager;
 import android.appwidget.AppWidgetProviderInfo;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.LauncherActivityInfo;
 import android.content.pm.LauncherApps;
 import android.content.pm.ResolveInfo;
@@ -19,6 +21,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -52,7 +55,10 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** The home screen: Living Sky widget, search bar and the 8 most launched apps; focusing the bar turns it into an app search. */
+/**
+ * The home screen: Living Sky widget, the open apps, search bar and the 8 most launched apps; focusing the bar turns
+ * it into an app search.
+ */
 public class HomeActivity extends Activity {
     private static final ComponentName SKY = new ComponentName("dev.livingsky", "dev.livingsky.LivingSkyWidget");
     private static final String SKY_URL = "https://github.com/raulconchello/living-sky/releases/latest";
@@ -60,7 +66,7 @@ public class HomeActivity extends Activity {
     private static final String KEY_WIDGET = "widgetId";
     private static final int HOST_ID = 1, REQ_BIND = 1;
 
-    private static final class App {
+    static final class App {
         final ComponentName component;
         final String label, key; // key: the label as the search matches it
         final Drawable icon;
@@ -77,6 +83,7 @@ public class HomeActivity extends Activity {
     private final List<App> results = new ArrayList<>(); // rows of the search list
     private List<App> apps = new ArrayList<>();          // all launchable apps, sorted by name
     private boolean searching, bindAsked;
+    private long closedAt; // last close from the wheel
 
     private AiSwipeLayout swipe;
     private ViewGroup content;
@@ -84,6 +91,7 @@ public class HomeActivity extends Activity {
     private FrameLayout widgetBox;
     private TextView widgetHint;
     private EditText search;
+    private OpenAppsWheel wheel;
     private LinearLayout top8;
     private ListView list;
 
@@ -118,6 +126,7 @@ public class HomeActivity extends Activity {
         widgetBox = findViewById(R.id.widget_box);
         widgetHint = findViewById(R.id.widget_hint);
         spacer = findViewById(R.id.spacer);
+        wheel = findViewById(R.id.wheel);
         search = findViewById(R.id.search);
         bottom = findViewById(R.id.bottom);
         top8 = findViewById(R.id.top8);
@@ -126,7 +135,16 @@ public class HomeActivity extends Activity {
 
         launcherApps = getSystemService(LauncherApps.class);
         widgets = AppWidgetManager.getInstance(this);
-        host = new AppWidgetHost(this, HOST_ID);
+        host = new AppWidgetHost(this, HOST_ID) {
+            @Override
+            protected AppWidgetHostView onCreateView(Context c, int id, AppWidgetProviderInfo info) {
+                return new AppWidgetHostView(c) {
+                    // The system re-applies its default padding when Living Sky is updated, cropping the card.
+                    @Override
+                    public void setPadding(int l, int t, int r, int b) { super.setPadding(0, 0, 0, 0); }
+                };
+            }
+        };
 
         content.setOnApplyWindowInsetsListener((v, insets) -> {
             Insets i = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
@@ -148,6 +166,8 @@ public class HomeActivity extends Activity {
         });
         usageHint.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
 
+        wheel.onOpen = this::launch;
+        wheel.onClose = this::close;
         list.setAdapter(adapter);
         list.setOnItemClickListener((parent, v, pos, id) -> launch(results.get(pos)));
         search.setOnFocusChangeListener((v, focused) -> {
@@ -193,6 +213,7 @@ public class HomeActivity extends Activity {
         closeSearch();
         TransitionManager.endTransitions(content); // or it would play on the way back
         host.stopListening();
+        sendBroadcast(new Intent("dev.livingsky.RESET_CITY").setPackage("dev.livingsky")); // a picked city is temporary
     }
 
     @Override
@@ -249,7 +270,6 @@ public class HomeActivity extends Activity {
             info = widgets.getAppWidgetInfo(id);
         }
         widgetView = host.createView(this, id, info);
-        widgetView.setPadding(0, 0, 0, 0);
         widgetView.updateAppWidgetSize(new Bundle(), Collections.singletonList(new SizeF(CARD_W, CARD_H)));
         widgetBox.addView(widgetView);
         widgetHint.setVisibility(View.GONE);
@@ -278,9 +298,10 @@ public class HomeActivity extends Activity {
 
     // ---- Apps
 
-    /** Reloads the app list and the top 8 off the main thread. */
+    /** Reloads the app list, the top 8 and the open apps off the main thread. */
     private void reload() {
         io.execute(() -> {
+            long started = System.currentTimeMillis();
             List<App> all = new ArrayList<>();
             Map<String, App> byPackage = new HashMap<>();
             for (LauncherActivityInfo info : launcherApps.getActivityList(null, Process.myUserHandle())) {
@@ -293,19 +314,27 @@ public class HomeActivity extends Activity {
             all.sort(Comparator.comparing(a -> a.key));
             boolean usageAllowed = getSystemService(AppOpsManager.class).unsafeCheckOpNoThrow(
                     AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), getPackageName()) == AppOpsManager.MODE_ALLOWED;
-            List<App> top = usageAllowed ? mostLaunched(byPackage) : null;
+            List<App> open = new ArrayList<>();
+            List<App> top = usageAllowed ? usage(byPackage, open) : null;
             runOnUiThread(() -> {
                 apps = all;
                 showTop(top);
+                if (closedAt < started) wheel.setApps(open); // else `open` predates a close: the wheel is right
                 if (searching) filter();
             });
         });
     }
 
-    /** The 8 packages with most launches in the last 7 days; a launch = resumed after a different package. */
-    private List<App> mostLaunched(Map<String, App> byPackage) {
+    /**
+     * One pass over the last 7 days of usage events. Returns the 8 packages with most launches (a launch = resumed
+     * after a different package) and fills `open`, most recent first: apps cannot read the recents list, so an app
+     * counts as open if it was in the foreground since boot (24 hours at most) and not closed from the wheel since.
+     */
+    private List<App> usage(Map<String, App> byPackage, List<App> open) {
         Map<String, Integer> count = new HashMap<>();
+        Map<String, Long> used = new HashMap<>(); // last time in the foreground
         long now = System.currentTimeMillis();
+        long since = now - Math.min(SystemClock.elapsedRealtime(), 86_400_000L);
         UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(now - 7 * 86_400_000L, now);
         UsageEvents.Event e = new UsageEvents.Event();
         String last = null;
@@ -314,14 +343,24 @@ public class HomeActivity extends Activity {
             String pkg = e.getPackageName();
             if (!pkg.equals(last)) count.merge(pkg, 1, Integer::sum);
             last = pkg;
+            if (e.getTimeStamp() >= since) used.put(pkg, e.getTimeStamp());
         }
         count.keySet().retainAll(byPackage.keySet());
         count.keySet().removeAll(Arrays.asList(AiSwipeLayout.PACKAGES));
-        // Other launchers count a "launch" on every Home press (priority < 0 is Settings' fallback home).
+        used.keySet().retainAll(byPackage.keySet());
+        // Other launchers are resumed on every Home press or recents (priority < 0 is Settings' fallback home).
         for (ResolveInfo r : getPackageManager().queryIntentActivities(
                 new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)) {
-            if (r.priority >= 0) count.remove(r.activityInfo.packageName);
+            if (r.priority < 0) continue;
+            count.remove(r.activityInfo.packageName);
+            used.remove(r.activityInfo.packageName);
         }
+        SharedPreferences closed = getSharedPreferences("closed", MODE_PRIVATE);
+        used.entrySet().removeIf(u -> closed.getLong(u.getKey(), 0) >= u.getValue());
+        List<String> recent = new ArrayList<>(used.keySet());
+        recent.sort(Comparator.comparing((String p) -> -used.get(p)));
+        for (String pkg : recent) open.add(byPackage.get(pkg));
+
         List<String> ranked = new ArrayList<>(count.keySet());
         ranked.sort(Comparator.comparing((String p) -> -count.get(p)).thenComparing(Comparator.<String>naturalOrder()));
         List<App> top = new ArrayList<>();
@@ -359,6 +398,12 @@ public class HomeActivity extends Activity {
     private void launch(App a) {
         launcherApps.startMainActivity(a.component, Process.myUserHandle(), null, null);
         closeSearch();
+    }
+
+    /** Keeps the app out of the wheel until it is used again (Android 14+ lets no app kill another). */
+    private void close(App a) {
+        closedAt = System.currentTimeMillis();
+        getSharedPreferences("closed", MODE_PRIVATE).edit().putLong(a.component.getPackageName(), closedAt).apply();
     }
 
     // ---- Search
