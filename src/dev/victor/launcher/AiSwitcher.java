@@ -20,6 +20,7 @@ import android.widget.LinearLayout;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * While Claude, ChatGPT or Gemini is in front, shows a small button at the bottom right; tapping it unfolds the
@@ -28,14 +29,15 @@ import java.util.Map;
  * The button and the apps are separate windows, so unfolding never resizes (and jolts) the button's.
  */
 public class AiSwitcher extends AccessibilityService {
-    private static final int SIZE = 36, BOTTOM = 12, GAP = 10; // dp
+    private static final int SIZE = 36, GAP = 10; // dp
 
     private final Map<ComponentName, Boolean> isActivity = new HashMap<>(); // window classes seen so far
     private WindowManager windows;
     private View button;
     private LinearLayout apps;
     private String front; // the AI app in front, or null
-    private boolean shown, expanded;
+    private String placed; // the app the button is placed for, null while hidden
+    private boolean expanded;
 
     @Override
     protected void onServiceConnected() {
@@ -75,26 +77,38 @@ public class AiSwitcher extends AccessibilityService {
                 if (front != null && !front.equals(was)) AiSwipeLayout.remember(this, front);
             }
         }
-        boolean show = front != null && !keyboardUp();
-        if (show == shown) return;
-        shown = show;
+        String want = front != null && !keyboardUp() ? front : null;
+        if (Objects.equals(want, placed)) return;
         collapse();
-        if (show) windows.addView(button, params(dp(SIZE), dp(BOTTOM), WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH));
-        else windows.removeView(button);
+        if (want == null) {
+            windows.removeView(button);
+        } else {
+            WindowManager.LayoutParams lp = params(dp(SIZE), 0, WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH, want);
+            if (placed == null) windows.addView(button, lp);
+            else windows.updateViewLayout(button, lp);
+        }
+        placed = want;
     }
 
     @Override
     public void onInterrupt() {
     }
 
-    private WindowManager.LayoutParams params(int size, int y, int flags) {
+    /**
+     * A window at the app's spot, raised by `above` dp. The spot (dp from the screen's bottom right to the button's
+     * edge) makes the button one more in Claude's and ChatGPT's tab bars; Gemini has none, so it goes below the end
+     * of its message bar.
+     */
+    private WindowManager.LayoutParams params(int size, int above, int flags, String app) {
+        int[] spot = app.equals("com.anthropic.claude") ? new int[]{12, 38}
+                : app.equals("com.openai.chatgpt") ? new int[]{12, 27} : new int[]{4, 12};
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(size, size,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | flags,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.BOTTOM | Gravity.END;
-        lp.x = dp(4); // clear of Gemini's message bar, the widest
-        lp.y = y;
+        lp.x = dp(spot[0]);
+        lp.y = dp(spot[1] + above);
         lp.windowAnimations = 0;
         return lp;
     }
@@ -139,7 +153,7 @@ public class AiSwitcher extends AccessibilityService {
             lp.bottomMargin = dp(GAP);
             apps.addView(icon, lp);
         }
-        WindowManager.LayoutParams lp = params(WindowManager.LayoutParams.WRAP_CONTENT, dp(BOTTOM + SIZE), 0);
+        WindowManager.LayoutParams lp = params(WindowManager.LayoutParams.WRAP_CONTENT, SIZE, 0, front);
         windows.addView(apps, lp);
         expanded = true;
     }

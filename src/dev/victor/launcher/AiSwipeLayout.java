@@ -174,27 +174,34 @@ public class AiSwipeLayout extends FrameLayout {
     private void settle(boolean open) {
         dragging = false;
         launched = open; // blocks new drags until the window is hidden
-        home.animate().translationX(open ? getWidth() : 0).setDuration(200);
-        panel.animate().translationX(open ? 0 : -getWidth()).setDuration(200)
-                .withEndAction(open ? this::launch : () -> panel.setVisibility(INVISIBLE));
+        // Over the app's own last frame the app starts as the finger lifts, while the page finishes sliding in, and
+        // takes its place with no animation of its own. Over the icon it fades in once the page is in.
+        boolean frame = panelScreen.getVisibility() == VISIBLE;
+        if (open && frame && !open(getContext(), lastUsed, true)) {
+            reset();
+            return;
+        }
+        home.animate().translationX(open ? getWidth() : 0).setDuration(150);
+        panel.animate().translationX(open ? 0 : -getWidth()).setDuration(150)
+                .withEndAction(!open ? () -> panel.setVisibility(INVISIBLE) : frame ? null : this::launch);
     }
 
     private void launch() {
-        // Over the app's own last frame there is nothing to animate: the app simply takes its place.
-        if (!open(getContext(), lastUsed, panelScreen.getVisibility() == VISIBLE ? 0 : android.R.anim.fade_in)) reset();
+        if (!open(getContext(), lastUsed, false)) reset();
     }
 
     static boolean open(Context context, String pkg) {
-        return open(context, pkg, android.R.anim.fade_in);
+        return open(context, pkg, false);
     }
 
-    /** Opens an AI app with the given enter animation (0 = none) and remembers it as the last used. */
-    private static boolean open(Context context, String pkg, int enterAnim) {
+    /** Opens an AI app, fading in or (instant) with no animation at all, and remembers it as the last used. */
+    private static boolean open(Context context, String pkg, boolean instant) {
         Intent intent = context.getPackageManager().getLaunchIntentForPackage(pkg);
         if (intent == null) return false;
         remember(context, pkg);
-        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                ActivityOptions.makeCustomAnimation(context, enterAnim, 0).toBundle());
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (instant) context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION));
+        else context.startActivity(intent, ActivityOptions.makeCustomAnimation(context, android.R.anim.fade_in, 0).toBundle());
         return true;
     }
 
