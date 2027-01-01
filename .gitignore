@@ -1,0 +1,8 @@
+build/
+keystore/
+*.jks
+.DS_Store
+.idea/
+.vscode/
+*.iml
+local.properties

@@ -1,0 +1,403 @@
+package dev.victor.launcher;
+
+import android.app.Activity;
+import android.app.AppOpsManager;
+import android.app.usage.UsageEvents;
+import android.app.usage.UsageStatsManager;
+import android.appwidget.AppWidgetHost;
+import android.appwidget.AppWidgetHostView;
+import android.appwidget.AppWidgetManager;
+import android.appwidget.AppWidgetProviderInfo;
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.pm.LauncherActivityInfo;
+import android.content.pm.LauncherApps;
+import android.graphics.Insets;
+import android.graphics.drawable.Drawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Process;
+import android.provider.Settings;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.transition.AutoTransition;
+import android.transition.TransitionManager;
+import android.transition.TransitionSet;
+import android.util.SizeF;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.BaseAdapter;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.TextView;
+import android.window.OnBackInvokedDispatcher;
+
+import java.text.Normalizer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** The home screen: Living Sky widget, search bar and the 8 most launched apps; focusing the bar turns it into an app search. */
+public class HomeActivity extends Activity {
+    private static final ComponentName SKY = new ComponentName("dev.livingsky", "dev.livingsky.LivingSkyWidget");
+    private static final String SKY_URL = "https://github.com/raulconchello/living-sky/releases/latest";
+    private static final float CARD_W = 379.4f, CARD_H = 192.4f; // dp: Living Sky's fixed card
+    private static final String KEY_WIDGET = "widgetId";
+    private static final int HOST_ID = 1, REQ_BIND = 1;
+
+    private static final class App {
+        final ComponentName component;
+        final String label, key; // key: the label as the search matches it
+        final Drawable icon;
+
+        App(LauncherActivityInfo info) {
+            component = info.getComponentName();
+            label = info.getLabel().toString();
+            key = norm(label);
+            icon = info.getIcon(0);
+        }
+    }
+
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final List<App> results = new ArrayList<>(); // rows of the search list
+    private List<App> apps = new ArrayList<>();          // all launchable apps, sorted by name
+    private boolean searching, bindAsked;
+
+    private AiSwipeLayout swipe;
+    private ViewGroup content;
+    private View header, spacer, bottom, usageHint;
+    private FrameLayout widgetBox;
+    private TextView widgetHint;
+    private EditText search;
+    private LinearLayout top8;
+    private ListView list;
+
+    private LauncherApps launcherApps;
+    private AppWidgetManager widgets;
+    private AppWidgetHost host;
+    private AppWidgetHostView widgetView;
+
+    private final BaseAdapter adapter = new BaseAdapter() {
+        @Override public int getCount() { return results.size(); }
+        @Override public Object getItem(int i) { return results.get(i); }
+        @Override public long getItemId(int i) { return i; }
+
+        @Override
+        public View getView(int i, View row, ViewGroup parent) {
+            if (row == null) row = getLayoutInflater().inflate(R.layout.app_row, parent, false);
+            App a = results.get(i);
+            ((ImageView) row.findViewById(R.id.icon)).setImageDrawable(a.icon);
+            ((TextView) row.findViewById(R.id.label)).setText(a.label);
+            return row;
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().setDecorFitsSystemWindows(false); // edge-to-edge on every API level, not only 35+
+        setContentView(R.layout.home);
+        swipe = findViewById(R.id.swipe);
+        content = findViewById(R.id.content);
+        header = findViewById(R.id.top);
+        widgetBox = findViewById(R.id.widget_box);
+        widgetHint = findViewById(R.id.widget_hint);
+        spacer = findViewById(R.id.spacer);
+        search = findViewById(R.id.search);
+        bottom = findViewById(R.id.bottom);
+        top8 = findViewById(R.id.top8);
+        usageHint = findViewById(R.id.usage_hint);
+        list = findViewById(R.id.list);
+
+        launcherApps = getSystemService(LauncherApps.class);
+        widgets = AppWidgetManager.getInstance(this);
+        host = new AppWidgetHost(this, HOST_ID);
+
+        content.setOnApplyWindowInsetsListener((v, insets) -> {
+            Insets i = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                    | WindowInsets.Type.ime());
+            v.setPadding(i.left, i.top, i.right, i.bottom);
+            return insets;
+        });
+
+        widgetBox.addOnLayoutChangeListener((v, l, t, r, b, l0, t0, r0, b0) -> {
+            if (r - l != r0 - l0) v.post(this::fitWidget);
+        });
+        widgetHint.setOnClickListener(v -> {
+            if (skyInstalled()) {
+                bindAsked = false;
+                setupWidget();
+            } else {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(SKY_URL)));
+            }
+        });
+        usageHint.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
+
+        list.setAdapter(adapter);
+        list.setOnItemClickListener((parent, v, pos, id) -> launch(results.get(pos)));
+        search.setOnFocusChangeListener((v, focused) -> {
+            if (focused) openSearch();
+        });
+        search.setOnEditorActionListener((v, action, event) -> {
+            if (searching && !results.isEmpty()) launch(results.get(0));
+            return true;
+        });
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (searching) filter();
+            }
+        });
+
+        // Always registered: with no callback the system default would finish the home activity on back.
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::closeSearch);
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        host.startListening();
+        setupWidget();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        reload();
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        closeSearch();
+        TransitionManager.endTransitions(content); // or it would play on the way back
+        host.stopListening();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        closeSearch(); // Home pressed while already here
+    }
+
+    @Override
+    public void onBackPressed() {
+        closeSearch(); // API 31-32 (no OnBackInvokedDispatcher)
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        if (request == REQ_BIND) setupWidget();
+    }
+
+    // ---- Living Sky widget
+
+    private boolean skyInstalled() {
+        for (AppWidgetProviderInfo p : widgets.getInstalledProvidersForPackage(SKY.getPackageName(), null)) {
+            if (SKY.equals(p.provider)) return true;
+        }
+        return false;
+    }
+
+    /** Shows the widget, binding it first if needed; otherwise the hint (not installed / permission refused). */
+    private void setupWidget() {
+        int id = getPreferences(MODE_PRIVATE).getInt(KEY_WIDGET, -1);
+        AppWidgetProviderInfo info = id == -1 ? null : widgets.getAppWidgetInfo(id);
+        if (info != null && widgetView != null) return;
+        widgetBox.removeAllViews();
+        widgetView = null;
+        if (info == null) {
+            boolean installed = skyInstalled();
+            widgetHint.setText(installed ? "Tap to add Living Sky" : "Install Living Sky");
+            widgetHint.setVisibility(View.VISIBLE);
+            widgetBox.setVisibility(View.GONE);
+            if (!installed) return;
+            // Never bound, or dropped by the system when Living Sky was uninstalled: start from a fresh id.
+            if (id != -1) host.deleteAppWidgetId(id);
+            id = host.allocateAppWidgetId();
+            getPreferences(MODE_PRIVATE).edit().putInt(KEY_WIDGET, id).apply();
+            if (!widgets.bindAppWidgetIdIfAllowed(id, SKY)) {
+                if (!bindAsked) { // once; after a refusal the hint asks again
+                    bindAsked = true;
+                    startActivityForResult(new Intent(AppWidgetManager.ACTION_APPWIDGET_BIND)
+                            .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                            .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, SKY), REQ_BIND);
+                }
+                return;
+            }
+            info = widgets.getAppWidgetInfo(id);
+        }
+        widgetView = host.createView(this, id, info);
+        widgetView.setPadding(0, 0, 0, 0);
+        widgetView.updateAppWidgetSize(new Bundle(), Collections.singletonList(new SizeF(CARD_W, CARD_H)));
+        widgetBox.addView(widgetView);
+        widgetHint.setVisibility(View.GONE);
+        widgetBox.setVisibility(View.VISIBLE);
+        fitWidget();
+    }
+
+    /**
+     * Living Sky ignores the widget options: it always draws its card at CARD_W x CARD_H dp (display density),
+     * centred in the host view. So the host view gets exactly that size and is scaled to the box width.
+     */
+    private void fitWidget() {
+        int boxW = widgetBox.getWidth();
+        if (widgetView == null || boxW == 0) return;
+        float density = getResources().getDisplayMetrics().density;
+        int w = Math.round(CARD_W * density), h = Math.round(CARD_H * density);
+        float scale = (float) boxW / w;
+        if (scale > 1 && scale < 1.02f) scale = 1; // as good as native: keep the bitmap pixel-exact
+        widgetView.setLayoutParams(new FrameLayout.LayoutParams(w, h, Gravity.CENTER_HORIZONTAL));
+        widgetView.setPivotX(w / 2f);
+        widgetView.setPivotY(0);
+        widgetView.setScaleX(scale);
+        widgetView.setScaleY(scale);
+        widgetBox.getLayoutParams().height = Math.round(h * scale);
+        widgetBox.requestLayout();
+    }
+
+    // ---- Apps
+
+    /** Reloads the app list and the top 8 off the main thread. */
+    private void reload() {
+        io.execute(() -> {
+            List<App> all = new ArrayList<>();
+            Map<String, App> byPackage = new HashMap<>();
+            for (LauncherActivityInfo info : launcherApps.getActivityList(null, Process.myUserHandle())) {
+                String pkg = info.getComponentName().getPackageName();
+                if (pkg.equals(getPackageName())) continue;
+                App a = new App(info);
+                all.add(a);
+                byPackage.putIfAbsent(pkg, a);
+            }
+            all.sort(Comparator.comparing(a -> a.key));
+            boolean usageAllowed = getSystemService(AppOpsManager.class).unsafeCheckOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), getPackageName()) == AppOpsManager.MODE_ALLOWED;
+            List<App> top = usageAllowed ? mostLaunched(byPackage) : null;
+            runOnUiThread(() -> {
+                apps = all;
+                showTop(top);
+                if (searching) filter();
+            });
+        });
+    }
+
+    /** The 8 packages with most launches in the last 7 days; a launch = resumed after a different package. */
+    private List<App> mostLaunched(Map<String, App> byPackage) {
+        Map<String, Integer> count = new HashMap<>();
+        long now = System.currentTimeMillis();
+        UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(now - 7 * 86_400_000L, now);
+        UsageEvents.Event e = new UsageEvents.Event();
+        String last = null;
+        while (events.getNextEvent(e)) {
+            if (e.getEventType() != UsageEvents.Event.ACTIVITY_RESUMED) continue;
+            String pkg = e.getPackageName();
+            if (!pkg.equals(last)) count.merge(pkg, 1, Integer::sum);
+            last = pkg;
+        }
+        count.keySet().retainAll(byPackage.keySet());
+        count.keySet().removeAll(Arrays.asList(AiSwipeLayout.PACKAGES));
+        List<String> ranked = new ArrayList<>(count.keySet());
+        ranked.sort(Comparator.comparing((String p) -> -count.get(p)).thenComparing(Comparator.<String>naturalOrder()));
+        List<App> top = new ArrayList<>();
+        for (String pkg : ranked.subList(0, Math.min(8, ranked.size()))) top.add(byPackage.get(pkg));
+        return top;
+    }
+
+    /** 2 rows x 4 icons; null = no usage access, show the hint instead. */
+    private void showTop(List<App> top) {
+        usageHint.setVisibility(top == null ? View.VISIBLE : View.GONE);
+        top8.setVisibility(top == null ? View.GONE : View.VISIBLE);
+        top8.removeAllViews();
+        if (top == null) return;
+        float density = getResources().getDisplayMetrics().density;
+        for (int r = 0; r < 2; r++) {
+            LinearLayout row = new LinearLayout(this);
+            for (int c = 0; c < 4; c++) {
+                ImageView cell = new ImageView(this); // empty cells keep the columns aligned
+                int i = r * 4 + c;
+                if (i < top.size()) {
+                    App a = top.get(i);
+                    cell.setImageDrawable(a.icon);
+                    cell.setContentDescription(a.label);
+                    cell.setOnClickListener(v -> launch(a));
+                }
+                row.addView(cell, new LinearLayout.LayoutParams(0, Math.round(56 * density), 1));
+            }
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = lp.bottomMargin = Math.round(10 * density);
+            top8.addView(row, lp);
+        }
+    }
+
+    private void launch(App a) {
+        launcherApps.startMainActivity(a.component, Process.myUserHandle(), null, null);
+        closeSearch();
+    }
+
+    // ---- Search
+
+    /** Lower case, accents stripped. */
+    private static String norm(String s) {
+        return Normalizer.normalize(s, Normalizer.Form.NFD).replaceAll("\\p{M}+", "").toLowerCase(Locale.ROOT);
+    }
+
+    private void filter() {
+        String q = norm(search.getText().toString().trim());
+        results.clear();
+        for (App a : apps) if (a.key.startsWith(q)) results.add(a);
+        for (App a : apps) if (a.key.indexOf(q) > 0) results.add(a); // contains, but not as a prefix
+        adapter.notifyDataSetChanged();
+        list.setSelection(0);
+    }
+
+    private void openSearch() {
+        if (searching) return;
+        searching = true;
+        swipe.swipeEnabled = false;
+        filter();
+        setSearchLayout(true);
+        getSystemService(InputMethodManager.class).showSoftInput(search, 0);
+    }
+
+    private void closeSearch() {
+        if (!searching) return;
+        searching = false;
+        swipe.swipeEnabled = true;
+        search.setText("");
+        content.requestFocus(); // takes the focus off the search bar
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(search.getWindowToken(), 0);
+        setSearchLayout(false);
+    }
+
+    private void setSearchLayout(boolean on) {
+        TransitionManager.beginDelayedTransition(content,
+                new AutoTransition().setOrdering(TransitionSet.ORDERING_TOGETHER).setDuration(200));
+        int home = on ? View.GONE : View.VISIBLE;
+        header.setVisibility(home);
+        spacer.setVisibility(home);
+        bottom.setVisibility(home);
+        list.setVisibility(on ? View.VISIBLE : View.GONE);
+    }
+}

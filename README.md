@@ -1,0 +1,31 @@
+# Launcher
+
+A one-screen Android launcher on a black background.
+
+<img src="docs/home.png" width="240" alt="Home screen"> <img src="docs/search.png" width="240" alt="Search">
+
+| Where | What |
+|---|---|
+| Top | [Living Sky](https://github.com/raulconchello/living-sky) widget |
+| Bottom | The 8 apps launched most in the last 7 days |
+| Search bar | Tap it: it moves to the top and lists apps by name. Enter opens the first one |
+| Swipe left or right | Opens the last-used of Claude, ChatGPT, Gemini. Drift up or down during the swipe to pick another |
+
+## Install on the phone (Android 12+)
+
+1. Install [Living Sky](https://github.com/raulconchello/living-sky/releases/latest) and give it location access, as its README says.
+2. Install [Obtainium](https://github.com/ImranR98/Obtainium/releases/latest), tap **Add app**, paste `https://github.com/Victoriano012/launcher`, and install.
+3. Press Home and choose **Launcher → Always**. Accept the widget prompt, then tap **Tap to allow usage access**.
+
+**Updating:** every push to `main` publishes a new release. Open Obtainium and tap update.
+
+## Build
+
+Needs JDK 17+ and the Android SDK (build-tools, platform 36). No Gradle.
+
+```sh
+./build.sh            # build/launcher.apk
+./build.sh install    # build and install on the phone attached over adb
+```
+
+Updates must be signed with the same key: `keystore/release.jks` (not in git) is also stored in the repository secrets `KEYSTORE_B64` and `KEYSTORE_PASS` for the release workflow.

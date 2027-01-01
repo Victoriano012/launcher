@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="utf-8"?>
+<dev.victor.launcher.AiSwipeLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/swipe"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <!-- Focusable so the search bar never takes the initial focus. Padding = window insets (HomeActivity). -->
+    <LinearLayout
+        android:id="@+id/content"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:focusable="true"
+        android:focusableInTouchMode="true"
+        android:defaultFocusHighlightEnabled="false">
+
+        <FrameLayout
+            android:id="@+id/top"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <!-- Holds the Living Sky host view; HomeActivity.fitWidget sets the height. -->
+            <FrameLayout
+                android:id="@+id/widget_box"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_marginLeft="16dp"
+                android:layout_marginTop="8dp"
+                android:layout_marginRight="16dp"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/widget_hint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:padding="24dp"
+                android:textColor="#FF8A8A8A"
+                android:textSize="14sp"
+                android:visibility="gone" />
+        </FrameLayout>
+
+        <Space
+            android:id="@+id/spacer"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <EditText
+            android:id="@+id/search"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginLeft="16dp"
+            android:layout_marginTop="8dp"
+            android:layout_marginRight="16dp"
+            android:layout_marginBottom="8dp"
+            android:background="@drawable/search_bg"
+            android:paddingLeft="20dp"
+            android:paddingRight="20dp"
+            android:hint="Search"
+            android:textColor="#FFFFFFFF"
+            android:textColorHint="#FF8A8A8A"
+            android:textSize="16sp"
+            android:inputType="text|textNoSuggestions"
+            android:maxLines="1"
+            android:imeOptions="actionSearch"
+            android:importantForAutofill="no" />
+
+        <FrameLayout
+            android:id="@+id/bottom"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <!-- 2 rows x 4 icons, filled by HomeActivity.showTop -->
+            <LinearLayout
+                android:id="@+id/top8"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingLeft="8dp"
+                android:paddingRight="8dp"
+                android:paddingBottom="8dp" />
+
+            <TextView
+                android:id="@+id/usage_hint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:padding="24dp"
+                android:text="Tap to allow usage access"
+                android:textColor="#FF8A8A8A"
+                android:textSize="14sp"
+                android:visibility="gone" />
+        </FrameLayout>
+
+        <ListView
+            android:id="@+id/list"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:divider="@null"
+            android:visibility="gone" />
+    </LinearLayout>
+</dev.victor.launcher.AiSwipeLayout>
