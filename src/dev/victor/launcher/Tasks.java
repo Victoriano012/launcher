@@ -38,22 +38,29 @@ public final class Tasks {
     }
 
     /**
-     * Writes the task's last frame, the picture the recents screen shows, as a JPEG. getTaskSnapshot's trailing
-     * booleans changed across versions; the first is always isLowResolution, any later one takeSnapshotIfNeeded.
+     * Writes the task's last frame, the picture the recents screen shows, as a JPEG. Android 17 moved it to a
+     * snapshot manager (task, 0, 1 = high resolution); before, getTaskSnapshot's trailing booleans changed across
+     * versions: the first is always isLowResolution, any later one takeSnapshotIfNeeded.
      */
     private static void snapshot(Object atm, int taskId) throws Exception {
-        for (Method m : atm.getClass().getMethods()) {
-            if (!m.getName().equals("getTaskSnapshot") || m.getParameterTypes()[0] != int.class) continue;
-            Object[] a = new Object[m.getParameterCount()];
-            a[0] = taskId;
-            for (int i = 1; i < a.length; i++) a[i] = i > 1;
-            Object shot = m.invoke(atm, a);
-            if (shot == null) return;
-            HardwareBuffer buffer = (HardwareBuffer) shot.getClass().getMethod("getHardwareBuffer").invoke(shot);
-            ColorSpace space = (ColorSpace) shot.getClass().getMethod("getColorSpace").invoke(shot);
-            Bitmap.wrapHardwareBuffer(buffer, space).compress(Bitmap.CompressFormat.JPEG, 85, System.out);
-            System.out.flush();
-            return;
+        Object shot = null;
+        try {
+            Object sm = atm.getClass().getMethod("getTaskSnapshotManager").invoke(atm);
+            shot = sm.getClass().getMethod("getTaskSnapshot", int.class, long.class, int.class).invoke(sm, taskId, 0L, 1);
+        } catch (NoSuchMethodException e) {
+            for (Method m : atm.getClass().getMethods()) {
+                if (!m.getName().equals("getTaskSnapshot") || m.getParameterTypes()[0] != int.class) continue;
+                Object[] a = new Object[m.getParameterCount()];
+                a[0] = taskId;
+                for (int i = 1; i < a.length; i++) a[i] = i > 1;
+                shot = m.invoke(atm, a);
+                break;
+            }
         }
+        if (shot == null) return;
+        HardwareBuffer buffer = (HardwareBuffer) shot.getClass().getMethod("getHardwareBuffer").invoke(shot);
+        ColorSpace space = (ColorSpace) shot.getClass().getMethod("getColorSpace").invoke(shot);
+        Bitmap.wrapHardwareBuffer(buffer, space).compress(Bitmap.CompressFormat.JPEG, 85, System.out);
+        System.out.flush();
     }
 }

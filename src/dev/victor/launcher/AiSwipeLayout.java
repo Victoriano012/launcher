@@ -1,8 +1,10 @@
 package dev.victor.launcher;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.ActivityOptions;
 import android.app.usage.UsageStats;
 import android.app.usage.UsageStatsManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -17,6 +19,7 @@ import android.view.MotionEvent;
 import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.accessibility.AccessibilityManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 
@@ -189,10 +192,15 @@ public class AiSwipeLayout extends FrameLayout {
     private static boolean open(Context context, String pkg, int enterAnim) {
         Intent intent = context.getPackageManager().getLaunchIntentForPackage(pkg);
         if (intent == null) return false;
-        prefs(context).edit().putString("pkg", pkg).putLong("time", System.currentTimeMillis()).apply();
+        remember(context, pkg);
         context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 ActivityOptions.makeCustomAnimation(context, enterAnim, 0).toBundle());
         return true;
+    }
+
+    /** Marks an AI app as the last used, for when usage stats don't see it (Gemini shows in the Google app). */
+    static void remember(Context context, String pkg) {
+        prefs(context).edit().putString("pkg", pkg).putLong("time", System.currentTimeMillis()).apply();
     }
 
     /** The AI app's last frame (through Shizuku), shown on the page instead of its icon; null when it has none. */
@@ -244,6 +252,15 @@ public class AiSwipeLayout extends FrameLayout {
         }).start();
     }
 
+    private static boolean switcherOn(Context context) {
+        ComponentName me = new ComponentName(context, AiSwitcher.class);
+        for (AccessibilityServiceInfo s : context.getSystemService(AccessibilityManager.class)
+                .getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)) {
+            if (me.equals(ComponentName.unflattenFromString(s.getId()))) return true;
+        }
+        return false;
+    }
+
     /** The installed AI apps, in PACKAGES order. */
     static List<String> installed(Context context) {
         List<String> found = new ArrayList<>();
@@ -261,6 +278,8 @@ public class AiSwipeLayout extends FrameLayout {
                 .queryAndAggregateUsageStats(now - 30 * 86_400_000L, now);
         String savedPkg = prefs(context).getString("pkg", null);
         long savedTime = prefs(context).getLong("time", 0);
+        // The AI switcher sees every AI app come to front, Gemini included: with it on, its record is exact.
+        if (savedPkg != null && switcherOn(context) && installed(context).contains(savedPkg)) return savedPkg;
         String last = null;
         long lastTime = -1;
         for (String pkg : installed(context)) {

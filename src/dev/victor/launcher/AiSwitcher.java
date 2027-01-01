@@ -3,9 +3,11 @@ package dev.victor.launcher;
 import android.accessibilityservice.AccessibilityService;
 import android.content.ComponentName;
 import android.content.pm.PackageManager;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
-import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -14,7 +16,6 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.TextView;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -22,44 +23,37 @@ import java.util.Map;
 
 /**
  * While Claude, ChatGPT or Gemini is in front, shows a small button at the bottom right; tapping it unfolds the
- * three apps to switch between them. An accessibility service, as that is the only way to see which app is in
- * front as it changes and to draw over it. Hidden while the keyboard is up, so it never covers keys.
+ * three apps above it to switch between them. An accessibility service, as that is the only way to see which app is
+ * in front as it changes and to draw over it. Hidden while the keyboard is up, so it never covers keys.
+ * The button and the apps are separate windows, so unfolding never resizes (and jolts) the button's.
  */
 public class AiSwitcher extends AccessibilityService {
+    private static final int SIZE = 40, BOTTOM = 12, GAP = 10; // dp
+
     private final Map<ComponentName, Boolean> isActivity = new HashMap<>(); // window classes seen so far
     private WindowManager windows;
-    private LinearLayout view, apps;
+    private View button;
+    private LinearLayout apps;
     private String front; // the AI app in front, or null
-    private boolean shown;
+    private boolean shown, expanded;
 
     @Override
     protected void onServiceConnected() {
         windows = getSystemService(WindowManager.class);
         apps = new LinearLayout(this);
         apps.setOrientation(LinearLayout.VERTICAL);
-        apps.setVisibility(View.GONE);
-
-        TextView button = new TextView(this);
-        button.setText("⇄");
-        button.setTextColor(Color.WHITE);
-        button.setTextSize(18);
-        button.setGravity(Gravity.CENTER);
-        GradientDrawable circle = new GradientDrawable();
-        circle.setShape(GradientDrawable.OVAL);
-        circle.setColor(0xCC303134);
-        button.setBackground(circle);
+        button = new SwapButton();
         button.setOnClickListener(v -> {
-            if (apps.getVisibility() == View.VISIBLE) collapse();
+            if (expanded) collapse();
             else expand();
         });
-
-        view = new LinearLayout(this);
-        view.setOrientation(LinearLayout.VERTICAL);
-        view.setGravity(Gravity.END);
-        view.addView(apps);
-        view.addView(button, new LinearLayout.LayoutParams(dp(40), dp(40)));
-        view.setOnTouchListener((v, e) -> { // a tap anywhere else folds the apps away
-            if (e.getActionMasked() == MotionEvent.ACTION_OUTSIDE) collapse();
+        button.setOnTouchListener((v, e) -> {
+            // A touch elsewhere folds the apps away. Touches on the apps above come with coordinates (our own
+            // window); on other apps without (0, 0).
+            if (e.getActionMasked() == MotionEvent.ACTION_OUTSIDE
+                    && !(e.getY() < 0 && e.getX() >= 0 && e.getX() < v.getWidth())) {
+                collapse();
+            }
             return false;
         });
     }
@@ -68,34 +62,41 @@ public class AiSwitcher extends AccessibilityService {
     public void onAccessibilityEvent(AccessibilityEvent e) {
         if (e.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 && e.getPackageName() != null && e.getClassName() != null) {
-            String pkg = e.getPackageName().toString();
+            String pkg = e.getPackageName().toString(), cls = e.getClassName().toString();
             // Only activities change what is in front; dialogs, toasts and system panels don't.
-            if (activity(new ComponentName(pkg, e.getClassName().toString()))) {
+            if (activity(new ComponentName(pkg, cls))) {
+                // The Gemini app only hands over to its screen inside the Google app.
+                if (pkg.equals("com.google.android.googlequicksearchbox") && cls.contains(".robin.")) {
+                    pkg = "com.google.android.apps.bard";
+                }
+                String was = front;
                 front = Arrays.asList(AiSwipeLayout.PACKAGES).contains(pkg) ? pkg : null;
+                // However it was opened: the home screen's swipe goes back to it.
+                if (front != null && !front.equals(was)) AiSwipeLayout.remember(this, front);
             }
         }
         boolean show = front != null && !keyboardUp();
         if (show == shown) return;
         shown = show;
-        if (show) {
-            collapse();
-            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                            | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
-                    PixelFormat.TRANSLUCENT);
-            lp.gravity = Gravity.BOTTOM | Gravity.END;
-            lp.x = dp(12);
-            lp.y = dp(120); // above the apps' message bar
-            windows.addView(view, lp);
-        } else {
-            windows.removeView(view);
-        }
+        collapse();
+        if (show) windows.addView(button, params(dp(SIZE), dp(BOTTOM), WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH));
+        else windows.removeView(button);
     }
 
     @Override
     public void onInterrupt() {
+    }
+
+    private WindowManager.LayoutParams params(int size, int y, int flags) {
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(size, size,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | flags,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
+        lp.x = dp(8);
+        lp.y = y;
+        lp.windowAnimations = 0;
+        return lp;
     }
 
     private boolean activity(ComponentName c) {
@@ -134,18 +135,62 @@ public class AiSwitcher extends AccessibilityService {
                 collapse();
                 if (!pkg.equals(front)) AiSwipeLayout.open(this, pkg);
             });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(40), dp(40));
-            lp.bottomMargin = dp(10);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(SIZE), dp(SIZE));
+            lp.bottomMargin = dp(GAP);
             apps.addView(icon, lp);
         }
-        apps.setVisibility(View.VISIBLE);
+        WindowManager.LayoutParams lp = params(WindowManager.LayoutParams.WRAP_CONTENT, dp(BOTTOM + SIZE), 0);
+        windows.addView(apps, lp);
+        expanded = true;
     }
 
     private void collapse() {
-        apps.setVisibility(View.GONE);
+        if (!expanded) return;
+        windows.removeView(apps);
+        expanded = false;
     }
 
     private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    /** A dark round button with two swap arrows drawn at its centre. */
+    private class SwapButton extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path arrows = new Path();
+
+        SwapButton() {
+            super(AiSwitcher.this);
+            paint.setStrokeWidth(dp(2));
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+            float c = w / 2f, d = dp(1);
+            arrows.reset();
+            arrows.moveTo(c - 7 * d, c - 4 * d); // → above the centre
+            arrows.lineTo(c + 7 * d, c - 4 * d);
+            arrows.moveTo(c + 3 * d, c - 8 * d);
+            arrows.lineTo(c + 7 * d, c - 4 * d);
+            arrows.lineTo(c + 3 * d, c);
+            arrows.moveTo(c + 7 * d, c + 4 * d); // ← below it
+            arrows.lineTo(c - 7 * d, c + 4 * d);
+            arrows.moveTo(c - 3 * d, c);
+            arrows.lineTo(c - 7 * d, c + 4 * d);
+            arrows.lineTo(c - 3 * d, c + 8 * d);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float c = getWidth() / 2f;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xCC303134);
+            canvas.drawCircle(c, c, c, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setColor(Color.WHITE);
+            canvas.drawPath(arrows, paint);
+        }
     }
 }
