@@ -9,7 +9,8 @@ A one-screen Android launcher on a black background.
 | Top | [Living Sky](https://github.com/raulconchello/living-sky) widget |
 | Bottom | The 8 apps launched most in the last 7 days |
 | Search bar | Tap it: it moves to the top and lists apps by name. Enter opens the first one |
-| Swipe left or right | Opens the last-used of Claude, ChatGPT, Gemini. Drift up or down during the swipe to pick another |
+| Swipe right | Pulls in the AI page from the left and opens the last-used of Claude, ChatGPT, Gemini. Drift up or down during the swipe to pick another |
+| Swipe down | Opens the notifications |
 
 ## Install on the phone (Android 12+)
 

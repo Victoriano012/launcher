@@ -5,6 +5,9 @@
     <!-- Special access, granted by the user in Settings > Usage access (ranks the top-8 row) -->
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
 
+    <!-- swipe down opens the notification shade -->
+    <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
+
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />

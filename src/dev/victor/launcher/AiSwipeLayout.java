@@ -9,6 +9,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 import android.view.Gravity;
@@ -22,24 +23,28 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
-/** Root of the home screen: a horizontal swipe fades in the AI apps and opens the selected one. */
+/**
+ * Root of the home screen. The AI apps are a second page to the left of it: dragging right pulls that page in
+ * like a pager, and settling on it opens the selected app. A swipe down opens the notifications.
+ */
 public class AiSwipeLayout extends FrameLayout {
     public static final String[] PACKAGES = {"com.anthropic.claude", "com.openai.chatgpt", "com.google.android.apps.bard"};
 
     public boolean swipeEnabled = true;
 
     private final LinearLayout panel;
+    private View home; // the home screen: the XML child
     private final VelocityTracker velocity = VelocityTracker.obtain();
     private final int slop;
     private List<String> installed = new ArrayList<>(); // one panel row per entry
     private String lastUsed;
     private float downX, downY;
-    private int dir; // +1 finger moving right (panel enters from the left), -1 the opposite
     private int startIndex, index;
-    private boolean dragging, launched;
+    private boolean dragging, launched, pulled;
 
     public AiSwipeLayout(Context context, AttributeSet attrs) {
         super(context, attrs);
@@ -56,7 +61,19 @@ public class AiSwipeLayout extends FrameLayout {
     @Override
     public void onViewAdded(View child) {
         super.onViewAdded(child);
-        if (child != panel) panel.bringToFront(); // XML children are added after the constructor
+        if (child != panel) { // XML children are added after the constructor
+            home = child;
+            panel.bringToFront();
+        }
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        super.onLayout(changed, l, t, r, b);
+        // The swipe starts at the left edge, where the system's back gesture lives: claim the most it allows
+        // (200dp of height), around the middle.
+        int mid = (b - t) / 2;
+        setSystemGestureExclusionRects(Collections.singletonList(new Rect(0, mid - dp(100), dp(40), mid + dp(100))));
     }
 
     @Override
@@ -78,13 +95,15 @@ public class AiSwipeLayout extends FrameLayout {
         if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
             downX = ev.getX();
             downY = ev.getY();
+            pulled = false;
         }
-        return tryStart(ev);
+        return tryStart(ev) || tryPull(ev);
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
         if (!dragging && !tryStart(ev)) {
+            tryPull(ev);
             super.onTouchEvent(ev);
             return true; // keep receiving the gesture when no child took it
         }
@@ -95,8 +114,9 @@ public class AiSwipeLayout extends FrameLayout {
                 break;
             case MotionEvent.ACTION_UP:
                 velocity.computeCurrentVelocity(1000);
-                settle(dir * (ev.getX() - downX) >= getWidth() * 0.25f
-                        || dir * velocity.getXVelocity() > dp(400));
+                float v = velocity.getXVelocity();
+                // A fling decides by its direction, a slow release by which page shows more.
+                settle(Math.abs(v) > dp(400) ? v > 0 : ev.getX() - downX > getWidth() / 2f);
                 break;
             case MotionEvent.ACTION_CANCEL:
                 settle(false);
@@ -110,13 +130,14 @@ public class AiSwipeLayout extends FrameLayout {
             return false;
         }
         float dx = ev.getX() - downX, dy = ev.getY() - downY;
-        if (Math.abs(dx) <= slop || Math.abs(dx) <= 2 * Math.abs(dy)) return false;
+        if (dx <= slop || dx <= 2 * Math.abs(dy)) return false; // only rightwards: the page is on the left
         panel.animate().cancel();
+        home.animate().cancel();
+        downX = ev.getX(); // the pages start moving from here, without a jump
         cancelLongPress();
         setPressed(false);
         velocity.clear();
         dragging = true;
-        dir = dx > 0 ? 1 : -1;
         startIndex = Math.max(0, installed.indexOf(lastUsed));
         index = -1;
         drag(ev);
@@ -124,12 +145,26 @@ public class AiSwipeLayout extends FrameLayout {
         return true;
     }
 
+    /** A swipe down opens the notification shade, as on the stock launcher. */
+    private boolean tryPull(MotionEvent ev) {
+        if (pulled) return true;
+        if (ev.getActionMasked() != MotionEvent.ACTION_MOVE || !swipeEnabled) return false;
+        float dx = ev.getX() - downX, dy = ev.getY() - downY;
+        // Twice the slop, so a scrolling child (the widget's list) claims its gesture first.
+        if (dy <= 2 * slop || dy <= 2 * Math.abs(dx)) return false;
+        pulled = true;
+        try { // not in the public SDK; without it the swipe does nothing
+            Object bar = getContext().getSystemService("statusbar");
+            bar.getClass().getMethod("expandNotificationsPanel").invoke(bar);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+        }
+        return true;
+    }
+
     private void drag(MotionEvent ev) {
-        // Fades in over the home screen (so the apps can be picked from the start) with a short slide;
-        // fully black exactly when releasing would open.
-        float p = Math.max(0, Math.min(1, dir * (ev.getX() - downX) / (getWidth() * 0.25f)));
-        panel.setAlpha(p);
-        panel.setTranslationX(dir * (p - 1) * dp(48));
+        float x = Math.max(0, Math.min(getWidth(), ev.getX() - downX));
+        home.setTranslationX(x);
+        panel.setTranslationX(x - getWidth());
         select(startIndex + Math.round((ev.getY() - downY) / dp(72)));
     }
 
@@ -149,7 +184,8 @@ public class AiSwipeLayout extends FrameLayout {
     private void settle(boolean open) {
         dragging = false;
         launched = open; // blocks new drags until the window is hidden
-        panel.animate().alpha(open ? 1 : 0).translationX(open ? 0 : -dir * dp(48)).setDuration(150)
+        home.animate().translationX(open ? getWidth() : 0).setDuration(200);
+        panel.animate().translationX(open ? 0 : -getWidth()).setDuration(200)
                 .withEndAction(open ? this::launch : () -> panel.setVisibility(INVISIBLE));
     }
 
@@ -169,6 +205,8 @@ public class AiSwipeLayout extends FrameLayout {
     private void reset() {
         panel.animate().cancel();
         panel.setVisibility(INVISIBLE);
+        home.animate().cancel();
+        home.setTranslationX(0);
         dragging = launched = false;
     }
 
