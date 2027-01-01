@@ -394,6 +394,15 @@ public class HomeActivity extends Activity {
     private void reload() {
         io.execute(() -> {
             long started = System.currentTimeMillis();
+            // First the AI app's last frame, for a swipe right after coming home. Not running: forgotten; Shizuku
+            // down or the fetch failed: the one kept from before stays.
+            Map<String, List<Integer>> found = recents();
+            String ai = AiSwipeLayout.lastUsed(this);
+            if (found != null && ai != null) {
+                Bitmap aiScreen = found.containsKey(ai) ? snapshot(found.get(ai).get(0)) : null;
+                if (aiScreen != null || !found.containsKey(ai)) runOnUiThread(() -> swipe.setScreen(ai, aiScreen));
+            }
+            Map<String, List<Integer>> tasks = found != null ? found : new LinkedHashMap<>();
             List<App> all = new ArrayList<>();
             Map<String, App> byPackage = new HashMap<>();
             for (LauncherActivityInfo info : launcherApps.getActivityList(null, Process.myUserHandle())) {
@@ -407,10 +416,6 @@ public class HomeActivity extends Activity {
             boolean usageAllowed = getSystemService(AppOpsManager.class).unsafeCheckOpNoThrow(
                     AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), getPackageName()) == AppOpsManager.MODE_ALLOWED;
             List<App> top = usageAllowed ? mostLaunched(byPackage) : null;
-            Map<String, List<Integer>> tasks = recents();
-            String ai = AiSwipeLayout.lastUsed(this);
-            Bitmap aiScreen = ai != null && tasks.containsKey(ai) ? snapshot(tasks.get(ai).get(0)) : null;
-            runOnUiThread(() -> swipe.setScreen(ai, aiScreen));
             List<App> open = new ArrayList<>();
             tasks.keySet().removeAll(Arrays.asList(AiSwipeLayout.PACKAGES)); // they have the swipe and their button
             for (String pkg : tasks.keySet()) if (byPackage.containsKey(pkg)) open.add(byPackage.get(pkg));
@@ -453,7 +458,7 @@ public class HomeActivity extends Activity {
         return top;
     }
 
-    /** The recents screen's tasks by package, most recent first; empty without Shizuku. */
+    /** The recents screen's tasks by package, most recent first; null without Shizuku. */
     private Map<String, List<Integer>> recents() {
         Map<String, List<Integer>> tasks = new LinkedHashMap<>();
         try {
@@ -462,7 +467,7 @@ public class HomeActivity extends Activity {
                 tasks.computeIfAbsent(f[1], k -> new ArrayList<>()).add(Integer.parseInt(f[0]));
             }
         } catch (Exception e) {
-            tasks.clear();
+            return null;
         }
         return tasks;
     }

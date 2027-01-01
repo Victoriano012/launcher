@@ -11,7 +11,7 @@ A one-screen Android launcher on a black background.
 | Right edge | The apps of the recents screen, most recent at the centre. Drag to turn, tap to reopen, swipe right to close. Needs [Shizuku](https://github.com/thedjchi/Shizuku) running; empty without it |
 | Search bar | Tap it: it moves to the top and lists apps by name. Opens the app as soon as one match is left; Enter opens the first one |
 | Swipe right | Pulls in the last-used of Claude, ChatGPT, Gemini (its last screen, with Shizuku) and opens it |
-| In an AI app | A button at the bottom right switches to another one. Needs the **AI switcher** accessibility service |
+| In an AI app | A button in the bottom bar switches to another one; swiping left from the middle of the right edge goes home. Needs the **AI switcher** accessibility service |
 | Swipe down | Opens the notifications |
 
 ## Install on the phone (Android 12+)

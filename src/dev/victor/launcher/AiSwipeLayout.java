@@ -19,12 +19,15 @@ import android.view.MotionEvent;
 import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.WindowInsetsController;
 import android.view.accessibility.AccessibilityManager;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -44,10 +47,10 @@ public class AiSwipeLayout extends FrameLayout {
     private final VelocityTracker velocity = VelocityTracker.obtain();
     private final int slop;
     private String lastUsed; // null when none is installed
-    private String screenPkg; // whose last frame `screen` is
-    private Bitmap screen;
+    private final Map<String, Bitmap> screens = new HashMap<>(); // each AI app's last frame
     private float downX, downY;
-    private boolean dragging, launched, pulled;
+    private boolean dragging, launched, pulled, screenLight, barsLight;
+    private final DecelerateInterpolator ease = new DecelerateInterpolator();
 
     public AiSwipeLayout(Context context, AttributeSet attrs) {
         super(context, attrs);
@@ -122,10 +125,10 @@ public class AiSwipeLayout extends FrameLayout {
                 velocity.computeCurrentVelocity(1000);
                 float v = velocity.getXVelocity();
                 // A fling decides by its direction, a slow release by which page shows more.
-                settle(Math.abs(v) > dp(400) ? v > 0 : ev.getX() - downX > getWidth() / 2f);
+                settle(Math.abs(v) > dp(400) ? v > 0 : ev.getX() - downX > getWidth() / 2f, v);
                 break;
             case MotionEvent.ACTION_CANCEL:
-                settle(false);
+                settle(false, 0);
                 break;
         }
         return true;
@@ -169,25 +172,38 @@ public class AiSwipeLayout extends FrameLayout {
         float x = Math.max(0, Math.min(getWidth(), ev.getX() - downX));
         home.setTranslationX(x);
         panel.setTranslationX(x - getWidth());
+        lightBars(x > getWidth() / 2f);
     }
 
-    private void settle(boolean open) {
+    /**
+     * The pages finish the move at the finger's speed (a slow release still takes at most 200 ms), easing out, and
+     * only then the app opens: over its own last frame with no animation, so it simply takes the frame's place.
+     */
+    private void settle(boolean open, float v) {
         dragging = false;
         launched = open; // blocks new drags until the window is hidden
-        // Over the app's own last frame the app starts as the finger lifts, while the page finishes sliding in, and
-        // takes its place with no animation of its own. Over the icon it fades in once the page is in.
-        boolean frame = panelScreen.getVisibility() == VISIBLE;
-        if (open && frame && !open(getContext(), lastUsed, true)) {
-            reset();
-            return;
-        }
-        home.animate().translationX(open ? getWidth() : 0).setDuration(150);
-        panel.animate().translationX(open ? 0 : -getWidth()).setDuration(150)
-                .withEndAction(!open ? () -> panel.setVisibility(INVISIBLE) : frame ? null : this::launch);
+        float to = open ? getWidth() : 0;
+        long ms = (long) Math.max(60, Math.min(200, 1000 * Math.abs(to - home.getTranslationX()) / Math.max(Math.abs(v), 1)));
+        lightBars(open);
+        home.animate().translationX(to).setDuration(ms).setInterpolator(ease);
+        panel.animate().translationX(to - getWidth()).setDuration(ms).setInterpolator(ease)
+                .withEndAction(open ? this::launch : () -> panel.setVisibility(INVISIBLE));
     }
 
     private void launch() {
-        if (!open(getContext(), lastUsed, false)) reset();
+        Bitmap frame = screens.get(lastUsed);
+        if (!open(getContext(), lastUsed, frame != null)) reset();
+        else if (frame != null && AiSwitcher.running != null) AiSwitcher.running.cover(lastUsed, frame);
+    }
+
+    /** Dark status and navigation bar icons while a light app frame fills most of the screen, as the app has them. */
+    private void lightBars(boolean appShows) {
+        int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+        boolean light = appShows && screenLight && panelScreen.getVisibility() == VISIBLE;
+        if (light != barsLight && getWindowInsetsController() != null) {
+            getWindowInsetsController().setSystemBarsAppearance(light ? mask : 0, mask);
+            barsLight = light;
+        }
     }
 
     static boolean open(Context context, String pkg) {
@@ -210,17 +226,22 @@ public class AiSwipeLayout extends FrameLayout {
         prefs(context).edit().putString("pkg", pkg).putLong("time", System.currentTimeMillis()).apply();
     }
 
-    /** The AI app's last frame (through Shizuku), shown on the page instead of its icon; null when it has none. */
+    /**
+     * An AI app's last frame (through Shizuku), shown on the page instead of its icon and kept until a newer one
+     * comes; null when the app is not running any more.
+     */
     void setScreen(String pkg, Bitmap frame) {
-        screenPkg = pkg;
-        screen = frame;
+        if (frame == null) screens.remove(pkg);
+        else screens.put(pkg, frame);
         if (!dragging && !launched) showPage();
     }
 
     private void showPage() {
-        boolean hasFrame = screen != null && lastUsed != null && lastUsed.equals(screenPkg);
-        panelScreen.setImageBitmap(hasFrame ? screen : null);
-        panelScreen.setVisibility(hasFrame ? VISIBLE : GONE);
+        Bitmap frame = lastUsed == null ? null : screens.get(lastUsed);
+        panelScreen.setImageBitmap(frame);
+        panelScreen.setVisibility(frame != null ? VISIBLE : GONE);
+        // The app's status bar area, as the system's icons will sit on it.
+        screenLight = frame != null && Color.luminance(frame.getPixel(frame.getWidth() / 2, frame.getHeight() / 100)) > 0.5f;
     }
 
     private void reset() {
@@ -229,6 +250,7 @@ public class AiSwipeLayout extends FrameLayout {
         home.animate().cancel();
         home.setTranslationX(0);
         dragging = launched = false;
+        lightBars(false);
     }
 
     private static SharedPreferences prefs(Context context) {

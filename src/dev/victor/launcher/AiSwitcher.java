@@ -1,16 +1,27 @@
 package dev.victor.launcher;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.ActivityOptions;
 import android.content.ComponentName;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Insets;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -18,6 +29,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -33,17 +45,47 @@ public class AiSwitcher extends AccessibilityService {
 
     private final Map<ComponentName, Boolean> isActivity = new HashMap<>(); // window classes seen so far
     private WindowManager windows;
-    private View button;
+    private View button, edge;
     private LinearLayout apps;
     private String front; // the AI app in front, or null
     private String placed; // the app the button is placed for, null while hidden
     private boolean expanded;
 
+    static AiSwitcher running; // the connected service; null while it is off
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable uncover = this::uncover;
+    private ImageView cover;
+    private String covered; // the app being opened under the cover, or null
+    private long coverDeadline;
+
     @Override
     protected void onServiceConnected() {
+        running = this;
+        cover = new ImageView(this);
+        cover.setScaleType(ImageView.ScaleType.MATRIX);
         windows = getSystemService(WindowManager.class);
         apps = new LinearLayout(this);
         apps.setOrientation(LinearLayout.VERTICAL);
+        // The middle of the right edge, where the system's back gesture gives way: swiping left from it goes home.
+        edge = new View(this);
+        edge.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) ->
+                v.setSystemGestureExclusionRects(Collections.singletonList(new Rect(0, 0, r - l, b - t))));
+        edge.setOnTouchListener(new View.OnTouchListener() {
+            private float downX;
+            private boolean gone;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    downX = e.getRawX();
+                    gone = false;
+                } else if (e.getActionMasked() == MotionEvent.ACTION_MOVE && !gone && downX - e.getRawX() > dp(40)) {
+                    gone = true;
+                    home();
+                }
+                return true;
+            }
+        });
         button = new SwapButton();
         button.setOnClickListener(v -> {
             if (expanded) collapse();
@@ -61,7 +103,68 @@ public class AiSwitcher extends AccessibilityService {
     }
 
     @Override
+    public boolean onUnbind(Intent intent) {
+        running = null;
+        return super.onUnbind(intent);
+    }
+
+    /**
+     * Holds an app's last frame over it while it opens, so a screen it rebuilds (blank, then fading in) never shows:
+     * lifted 250 ms after the app last drew (at most 1.5 s), fading into the live app. Between the system bars, whose
+     * icons stay on top; touches pass through.
+     */
+    void cover(String pkg, Bitmap frame) {
+        Insets bars = windows.getCurrentWindowMetrics().getWindowInsets().getInsets(WindowInsets.Type.systemBars());
+        Rect screen = windows.getMaximumWindowMetrics().getBounds();
+        Matrix m = new Matrix();
+        m.setScale((float) screen.width() / frame.getWidth(), (float) screen.height() / frame.getHeight());
+        m.postTranslate(0, -bars.top);
+        cover.animate().cancel();
+        cover.setAlpha(1f);
+        cover.setImageBitmap(frame);
+        cover.setImageMatrix(m);
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT,
+                screen.height() - bars.top - bars.bottom, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.y = bars.top;
+        lp.windowAnimations = 0;
+        if (cover.getParent() == null) windows.addView(cover, lp);
+        else windows.updateViewLayout(cover, lp);
+        covered = pkg;
+        coverDeadline = SystemClock.uptimeMillis() + 1500;
+        handler.removeCallbacks(uncover);
+        handler.postAtTime(uncover, coverDeadline);
+        watchDrawing(true);
+    }
+
+    private void uncover() {
+        covered = null;
+        watchDrawing(false);
+        cover.animate().alpha(0).setDuration(120).withEndAction(() -> {
+            if (cover.getParent() != null) windows.removeView(cover);
+        });
+    }
+
+    /** Content changes are only wanted while a cover waits for the app to finish drawing. */
+    private void watchDrawing(boolean on) {
+        AccessibilityServiceInfo info = getServiceInfo();
+        int type = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED;
+        info.eventTypes = on ? info.eventTypes | type : info.eventTypes & ~type;
+        setServiceInfo(info);
+    }
+
+    @Override
     public void onAccessibilityEvent(AccessibilityEvent e) {
+        if (covered != null && e.getPackageName() != null) {
+            String pkg = e.getPackageName().toString();
+            if (pkg.equals(covered) || pkg.equals("com.google.android.googlequicksearchbox")) { // Gemini draws in it
+                handler.removeCallbacks(uncover);
+                handler.postAtTime(uncover, Math.min(SystemClock.uptimeMillis() + 250, coverDeadline));
+            }
+        }
         if (e.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 && e.getPackageName() != null && e.getClassName() != null) {
             String pkg = e.getPackageName().toString(), cls = e.getClassName().toString();
@@ -82,12 +185,31 @@ public class AiSwitcher extends AccessibilityService {
         collapse();
         if (want == null) {
             windows.removeView(button);
+            windows.removeView(edge);
         } else {
             WindowManager.LayoutParams lp = params(dp(SIZE), 0, WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH, want);
-            if (placed == null) windows.addView(button, lp);
-            else windows.updateViewLayout(button, lp);
+            if (placed != null) {
+                windows.updateViewLayout(button, lp);
+            } else {
+                windows.addView(button, lp);
+                WindowManager.LayoutParams ep = new WindowManager.LayoutParams(dp(24), dp(200),
+                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                        PixelFormat.TRANSLUCENT);
+                ep.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+                ep.windowAnimations = 0;
+                windows.addView(edge, ep);
+            }
         }
         placed = want;
+    }
+
+    /** Home slides in from the right and the AI app out to the left: the home screen is the page right of it. */
+    private void home() {
+        collapse();
+        startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setPackage(getPackageName())
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                ActivityOptions.makeCustomAnimation(this, R.anim.from_right, R.anim.to_left).toBundle());
     }
 
     @Override
