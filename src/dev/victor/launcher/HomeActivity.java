@@ -12,6 +12,7 @@ import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.LauncherActivityInfo;
 import android.content.pm.LauncherApps;
+import android.content.pm.ResolveInfo;
 import android.graphics.Insets;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
@@ -258,15 +259,14 @@ public class HomeActivity extends Activity {
 
     /**
      * Living Sky ignores the widget options: it always draws its card at CARD_W x CARD_H dp (display density),
-     * centred in the host view. So the host view gets exactly that size and is scaled to the box width.
+     * centred in the host view. So the host view gets exactly that size, scaled down only on narrower screens.
      */
     private void fitWidget() {
         int boxW = widgetBox.getWidth();
         if (widgetView == null || boxW == 0) return;
         float density = getResources().getDisplayMetrics().density;
         int w = Math.round(CARD_W * density), h = Math.round(CARD_H * density);
-        float scale = (float) boxW / w;
-        if (scale > 1 && scale < 1.02f) scale = 1; // as good as native: keep the bitmap pixel-exact
+        float scale = Math.min(1, (float) boxW / w); // native (pixel-exact) when it fits, else shrunk to the width
         widgetView.setLayoutParams(new FrameLayout.LayoutParams(w, h, Gravity.CENTER_HORIZONTAL));
         widgetView.setPivotX(w / 2f);
         widgetView.setPivotY(0);
@@ -317,6 +317,11 @@ public class HomeActivity extends Activity {
         }
         count.keySet().retainAll(byPackage.keySet());
         count.keySet().removeAll(Arrays.asList(AiSwipeLayout.PACKAGES));
+        // Other launchers count a "launch" on every Home press (priority < 0 is Settings' fallback home).
+        for (ResolveInfo r : getPackageManager().queryIntentActivities(
+                new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)) {
+            if (r.priority >= 0) count.remove(r.activityInfo.packageName);
+        }
         List<String> ranked = new ArrayList<>(count.keySet());
         ranked.sort(Comparator.comparing((String p) -> -count.get(p)).thenComparing(Comparator.<String>naturalOrder()));
         List<App> top = new ArrayList<>();
