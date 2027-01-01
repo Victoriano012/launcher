@@ -6,21 +6,19 @@ import android.app.usage.UsageStatsManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 import android.view.Gravity;
-import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
-import android.widget.TextView;
+import android.widget.ImageView;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -28,31 +26,36 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Root of the home screen. The AI apps are a second page to the left of it: dragging right pulls that page in
- * like a pager, and settling on it opens the selected app. A swipe down opens the notifications.
+ * Root of the home screen. The last-used AI app is a second page to the left of it: dragging right pulls that page
+ * (the app's last frame, or without Shizuku its icon on black) in like a pager, and settling on it opens the app.
+ * A swipe down opens the notifications.
  */
 public class AiSwipeLayout extends FrameLayout {
     public static final String[] PACKAGES = {"com.anthropic.claude", "com.openai.chatgpt", "com.google.android.apps.bard"};
 
     public boolean swipeEnabled = true;
 
-    private final LinearLayout panel;
+    private final FrameLayout panel;
+    private final ImageView panelIcon, panelScreen;
     private View home; // the home screen: the XML child
     private final VelocityTracker velocity = VelocityTracker.obtain();
     private final int slop;
-    private List<String> installed = new ArrayList<>(); // one panel row per entry
-    private String lastUsed;
+    private String lastUsed; // null when none is installed
+    private String screenPkg; // whose last frame `screen` is
+    private Bitmap screen;
     private float downX, downY;
-    private int startIndex, index;
     private boolean dragging, launched, pulled;
 
     public AiSwipeLayout(Context context, AttributeSet attrs) {
         super(context, attrs);
         slop = ViewConfiguration.get(context).getScaledTouchSlop();
-        panel = new LinearLayout(context);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setGravity(Gravity.CENTER);
+        panel = new FrameLayout(context);
         panel.setBackgroundColor(Color.BLACK);
+        panelIcon = new ImageView(context);
+        panel.addView(panelIcon, new FrameLayout.LayoutParams(dp(96), dp(96), Gravity.CENTER));
+        panelScreen = new ImageView(context);
+        panelScreen.setScaleType(ImageView.ScaleType.FIT_XY); // the frame is the whole screen, scaled down
+        panel.addView(panelScreen, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         panel.setClickable(true); // swallow touches instead of passing them to the home screen below
         panel.setVisibility(INVISIBLE);
         addView(panel);
@@ -126,7 +129,7 @@ public class AiSwipeLayout extends FrameLayout {
     }
 
     private boolean tryStart(MotionEvent ev) {
-        if (ev.getActionMasked() != MotionEvent.ACTION_MOVE || !swipeEnabled || launched || installed.isEmpty()) {
+        if (ev.getActionMasked() != MotionEvent.ACTION_MOVE || !swipeEnabled || launched || lastUsed == null) {
             return false;
         }
         float dx = ev.getX() - downX, dy = ev.getY() - downY;
@@ -138,8 +141,6 @@ public class AiSwipeLayout extends FrameLayout {
         setPressed(false);
         velocity.clear();
         dragging = true;
-        startIndex = Math.max(0, installed.indexOf(lastUsed));
-        index = -1;
         drag(ev);
         panel.setVisibility(VISIBLE);
         return true;
@@ -150,8 +151,8 @@ public class AiSwipeLayout extends FrameLayout {
         if (pulled) return true;
         if (ev.getActionMasked() != MotionEvent.ACTION_MOVE || !swipeEnabled) return false;
         float dx = ev.getX() - downX, dy = ev.getY() - downY;
-        // Twice the slop, so a scrolling child (the widget's list) claims its gesture first.
-        if (dy <= 2 * slop || dy <= 2 * Math.abs(dx)) return false;
+        // A deliberate pull, and well past the slop so a scrolling child (the widget's list) claims its gesture first.
+        if (dy <= dp(64) || dy <= 2 * Math.abs(dx)) return false;
         pulled = true;
         try { // not in the public SDK; without it the swipe does nothing
             Object bar = getContext().getSystemService("statusbar");
@@ -165,20 +166,6 @@ public class AiSwipeLayout extends FrameLayout {
         float x = Math.max(0, Math.min(getWidth(), ev.getX() - downX));
         home.setTranslationX(x);
         panel.setTranslationX(x - getWidth());
-        select(startIndex + Math.round((ev.getY() - downY) / dp(72)));
-    }
-
-    private void select(int i) {
-        i = Math.max(0, Math.min(installed.size() - 1, i));
-        if (i == index) return;
-        if (index >= 0) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); // not for the initial selection
-        index = i;
-        for (int k = 0; k < panel.getChildCount(); k++) {
-            View row = panel.getChildAt(k);
-            row.setAlpha(k == i ? 1f : 0.35f);
-            row.setScaleX(k == i ? 1.15f : 1f);
-            row.setScaleY(k == i ? 1.15f : 1f);
-        }
     }
 
     private void settle(boolean open) {
@@ -190,16 +177,35 @@ public class AiSwipeLayout extends FrameLayout {
     }
 
     private void launch() {
-        String pkg = installed.get(index);
-        Intent intent = getContext().getPackageManager().getLaunchIntentForPackage(pkg);
-        if (intent == null) {
-            reset();
-            return;
-        }
-        prefs().edit().putString("pkg", pkg).putLong("time", System.currentTimeMillis()).apply();
-        lastUsed = pkg;
-        getContext().startActivity(intent,
-                ActivityOptions.makeCustomAnimation(getContext(), android.R.anim.fade_in, 0).toBundle());
+        // Over the app's own last frame there is nothing to animate: the app simply takes its place.
+        if (!open(getContext(), lastUsed, panelScreen.getVisibility() == VISIBLE ? 0 : android.R.anim.fade_in)) reset();
+    }
+
+    static boolean open(Context context, String pkg) {
+        return open(context, pkg, android.R.anim.fade_in);
+    }
+
+    /** Opens an AI app with the given enter animation (0 = none) and remembers it as the last used. */
+    private static boolean open(Context context, String pkg, int enterAnim) {
+        Intent intent = context.getPackageManager().getLaunchIntentForPackage(pkg);
+        if (intent == null) return false;
+        prefs(context).edit().putString("pkg", pkg).putLong("time", System.currentTimeMillis()).apply();
+        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                ActivityOptions.makeCustomAnimation(context, enterAnim, 0).toBundle());
+        return true;
+    }
+
+    /** The AI app's last frame (through Shizuku), shown on the page instead of its icon; null when it has none. */
+    void setScreen(String pkg, Bitmap frame) {
+        screenPkg = pkg;
+        screen = frame;
+        if (!dragging && !launched) showPage();
+    }
+
+    private void showPage() {
+        boolean hasFrame = screen != null && lastUsed != null && lastUsed.equals(screenPkg);
+        panelScreen.setImageBitmap(hasFrame ? screen : null);
+        panelScreen.setVisibility(hasFrame ? VISIBLE : GONE);
     }
 
     private void reset() {
@@ -210,69 +216,61 @@ public class AiSwipeLayout extends FrameLayout {
         dragging = launched = false;
     }
 
-    private SharedPreferences prefs() {
-        return getContext().getSharedPreferences("ai_swipe", Context.MODE_PRIVATE);
+    private static SharedPreferences prefs(Context context) {
+        return context.getSharedPreferences("ai_swipe", Context.MODE_PRIVATE);
     }
 
     private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
-    /** Finds the installed apps and the one used last, off the main thread. */
+    /** Finds the AI app used last, off the main thread. */
     private void refresh() {
         Context context = getContext();
         new Thread(() -> {
-            PackageManager pm = context.getPackageManager();
-            long now = System.currentTimeMillis();
-            // Empty when usage access has not been granted.
-            Map<String, UsageStats> stats = context.getSystemService(UsageStatsManager.class)
-                    .queryAndAggregateUsageStats(now - 30 * 86_400_000L, now);
-            String savedPkg = prefs().getString("pkg", null);
-            long savedTime = prefs().getLong("time", 0);
-            List<String> found = new ArrayList<>();
-            List<Drawable> icons = new ArrayList<>();
-            List<CharSequence> labels = new ArrayList<>();
-            String last = null;
-            long lastTime = -1;
-            for (String pkg : PACKAGES) {
-                ApplicationInfo info;
-                try {
-                    info = pm.getApplicationInfo(pkg, 0);
-                } catch (PackageManager.NameNotFoundException e) {
-                    continue;
-                }
-                found.add(pkg);
-                icons.add(pm.getApplicationIcon(info));
-                labels.add(pm.getApplicationLabel(info));
-                UsageStats s = stats.get(pkg);
-                long t = Math.max(s == null ? 0 : s.getLastTimeUsed(), pkg.equals(savedPkg) ? savedTime : 0);
-                if (t > lastTime) { // strict: with no data the first installed app wins
-                    lastTime = t;
-                    last = pkg;
-                }
+            String last = lastUsed(context);
+            Drawable icon = null;
+            try {
+                if (last != null) icon = context.getPackageManager().getApplicationIcon(last);
+            } catch (PackageManager.NameNotFoundException ignored) {
             }
-            String lastFound = last;
-            post(() -> setApps(found, icons, labels, lastFound));
+            Drawable found = icon;
+            post(() -> {
+                if (dragging || launched) return;
+                lastUsed = last;
+                panelIcon.setImageDrawable(found);
+                showPage();
+            });
         }).start();
     }
 
-    private void setApps(List<String> found, List<Drawable> icons, List<CharSequence> labels, String last) {
-        if (dragging || launched) return; // index points into the current rows
-        installed = found;
-        lastUsed = last;
-        panel.removeAllViews();
-        for (int i = 0; i < found.size(); i++) {
-            Drawable icon = icons.get(i);
-            icon.setBounds(0, 0, dp(72), dp(72));
-            TextView row = new TextView(getContext());
-            row.setCompoundDrawables(null, icon, null, null);
-            row.setCompoundDrawablePadding(dp(10));
-            row.setText(labels.get(i));
-            row.setTextColor(Color.WHITE);
-            row.setTextSize(15);
-            row.setGravity(Gravity.CENTER);
-            row.setPadding(0, dp(24), 0, dp(24));
-            panel.addView(row);
+    /** The installed AI apps, in PACKAGES order. */
+    static List<String> installed(Context context) {
+        List<String> found = new ArrayList<>();
+        for (String pkg : PACKAGES) {
+            if (context.getPackageManager().getLaunchIntentForPackage(pkg) != null) found.add(pkg);
         }
+        return found;
+    }
+
+    /** The installed AI app used last (usage stats, or opened from here), null if none is installed. */
+    static String lastUsed(Context context) {
+        long now = System.currentTimeMillis();
+        // Empty when usage access has not been granted.
+        Map<String, UsageStats> stats = context.getSystemService(UsageStatsManager.class)
+                .queryAndAggregateUsageStats(now - 30 * 86_400_000L, now);
+        String savedPkg = prefs(context).getString("pkg", null);
+        long savedTime = prefs(context).getLong("time", 0);
+        String last = null;
+        long lastTime = -1;
+        for (String pkg : installed(context)) {
+            UsageStats s = stats.get(pkg);
+            long t = Math.max(s == null ? 0 : s.getLastTimeUsed(), pkg.equals(savedPkg) ? savedTime : 0);
+            if (t > lastTime) { // strict: with no data the first installed app wins
+                lastTime = t;
+                last = pkg;
+            }
+        }
+        return last;
     }
 }

@@ -6,11 +6,12 @@ A one-screen Android launcher on a black background.
 
 | Where | What |
 |---|---|
-| Top | [Living Sky](https://github.com/raulconchello/living-sky) widget |
+| Top | [Living Sky](https://github.com/Victoriano012/living-sky) widget. Swipe its day strip sideways for days 6–15 |
 | Bottom | The 8 apps launched most in the last 7 days |
 | Right edge | The apps of the recents screen, most recent at the centre. Drag to turn, tap to reopen, swipe right to close. Needs [Shizuku](https://github.com/thedjchi/Shizuku) running; empty without it |
 | Search bar | Tap it: it moves to the top and lists apps by name. Opens the app as soon as one match is left; Enter opens the first one |
-| Swipe right | Pulls in the AI page from the left and opens the last-used of Claude, ChatGPT, Gemini. Drift up or down during the swipe to pick another |
+| Swipe right | Pulls in the last-used of Claude, ChatGPT, Gemini (its last screen, with Shizuku) and opens it |
+| In an AI app | A button at the bottom right switches to another one. Needs the **AI switcher** accessibility service |
 | Swipe down | Opens the notifications |
 
 ## Install on the phone (Android 12+)

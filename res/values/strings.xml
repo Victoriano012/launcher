@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ai_switcher_description">Shows a button over Claude, ChatGPT and Gemini to switch between them.</string>
+</resources>

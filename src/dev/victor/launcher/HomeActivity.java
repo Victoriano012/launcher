@@ -15,6 +15,8 @@ import android.content.pm.PackageManager;
 import android.content.pm.LauncherActivityInfo;
 import android.content.pm.LauncherApps;
 import android.content.pm.ResolveInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Insets;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
@@ -29,7 +31,9 @@ import android.transition.TransitionManager;
 import android.transition.TransitionSet;
 import android.util.SizeF;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.inputmethod.InputMethodManager;
@@ -45,6 +49,8 @@ import android.window.OnBackInvokedDispatcher;
 import rikka.shizuku.Shizuku;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
 import java.text.Normalizer;
@@ -70,6 +76,8 @@ public class HomeActivity extends Activity {
     private static final float CARD_W = 379.4f, CARD_H = 192.4f; // dp: Living Sky's fixed card
     private static final String KEY_WIDGET = "widgetId";
     private static final int HOST_ID = 1, REQ_BIND = 1;
+    private static final float STRIP_X1 = 270, STRIP_Y0 = 137; // dp in the card: the daily forecast strip
+    private static final int DAY_PAGES = 3;                     // of 5 days each
 
     static final class App {
         final ComponentName component;
@@ -89,6 +97,7 @@ public class HomeActivity extends Activity {
     private List<App> apps = new ArrayList<>();          // all launchable apps, sorted by name
     private boolean searching, bindAsked;
     private long closedAt; // last close from the wheel
+    private int dayPage;   // which 5 days the widget's strip shows
     private Map<String, List<Integer>> taskIds = new HashMap<>(); // package -> its recents tasks
 
     private AiSwipeLayout swipe;
@@ -152,11 +161,7 @@ public class HomeActivity extends Activity {
         host = new AppWidgetHost(this, HOST_ID) {
             @Override
             protected AppWidgetHostView onCreateView(Context c, int id, AppWidgetProviderInfo info) {
-                return new AppWidgetHostView(c) {
-                    // The system re-applies its default padding when Living Sky is updated, cropping the card.
-                    @Override
-                    public void setPadding(int l, int t, int r, int b) { super.setPadding(0, 0, 0, 0); }
-                };
+                return new SkyView(c);
             }
         };
 
@@ -234,6 +239,7 @@ public class HomeActivity extends Activity {
         TransitionManager.endTransitions(content); // or it would play on the way back
         host.stopListening();
         sendBroadcast(new Intent("dev.livingsky.RESET_CITY").setPackage("dev.livingsky")); // a picked city is temporary
+        if (dayPage != 0) showDays(0); // and so are later days
     }
 
     @Override
@@ -324,6 +330,64 @@ public class HomeActivity extends Activity {
         widgetBox.requestLayout();
     }
 
+    /**
+     * The Living Sky widget's view. Widgets can't take swipes, so a horizontal swipe over its daily forecast strip
+     * is caught here and Living Sky is told which 5 days to show (page 0 = from today).
+     */
+    private class SkyView extends AppWidgetHostView {
+        private final int slop = ViewConfiguration.get(HomeActivity.this).getScaledTouchSlop();
+        private float downX, downY;
+        private boolean inStrip, swiping;
+
+        SkyView(Context c) {
+            super(c);
+        }
+
+        // The system re-applies its default padding when Living Sky is updated, cropping the card.
+        @Override
+        public void setPadding(int l, int t, int r, int b) {
+            super.setPadding(0, 0, 0, 0);
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent e) {
+            float density = getResources().getDisplayMetrics().density;
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                downX = e.getX();
+                downY = e.getY();
+                swiping = false;
+                inStrip = e.getX() / density < STRIP_X1 && e.getY() / density > STRIP_Y0;
+                // The hourly column scrolls itself, even on a flick too fast for its list to claim in time; past
+                // page 0 a swipe right on the strip pages back. Neither opens the shade or the AI app.
+                if (e.getX() / density >= STRIP_X1 || inStrip && dayPage > 0) {
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                }
+            } else if (e.getActionMasked() == MotionEvent.ACTION_MOVE && inStrip) {
+                float dx = e.getX() - downX;
+                if (Math.abs(dx) > slop && Math.abs(dx) > 2 * Math.abs(e.getY() - downY)
+                        && (dx < 0 ? dayPage < DAY_PAGES - 1 : dayPage > 0)) {
+                    swiping = true;
+                }
+            }
+            return swiping;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            if (!swiping) return super.onTouchEvent(e);
+            if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                showDays(dayPage + (e.getX() < downX ? 1 : -1));
+                swiping = false;
+            }
+            return true;
+        }
+    }
+
+    private void showDays(int page) {
+        dayPage = page;
+        sendBroadcast(new Intent("dev.livingsky.DAYS").setPackage(SKY.getPackageName()).putExtra("page", page));
+    }
+
     // ---- Apps
 
     /** Reloads the app list, the top 8 and the open apps off the main thread. */
@@ -344,7 +408,11 @@ public class HomeActivity extends Activity {
                     AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), getPackageName()) == AppOpsManager.MODE_ALLOWED;
             List<App> top = usageAllowed ? mostLaunched(byPackage) : null;
             Map<String, List<Integer>> tasks = recents();
+            String ai = AiSwipeLayout.lastUsed(this);
+            Bitmap aiScreen = ai != null && tasks.containsKey(ai) ? snapshot(tasks.get(ai).get(0)) : null;
+            runOnUiThread(() -> swipe.setScreen(ai, aiScreen));
             List<App> open = new ArrayList<>();
+            tasks.keySet().removeAll(Arrays.asList(AiSwipeLayout.PACKAGES)); // they have the swipe and their button
             for (String pkg : tasks.keySet()) if (byPackage.containsKey(pkg)) open.add(byPackage.get(pkg));
             runOnUiThread(() -> {
                 apps = all;
@@ -404,6 +472,14 @@ public class HomeActivity extends Activity {
      * running or not allowed. Shizuku 13 made newProcess private; it is still the simplest way to run a command.
      */
     private List<String> shell(String... args) throws Exception {
+        List<String> lines = new ArrayList<>();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(tasksProcess(args).getInputStream()))) {
+            for (String line; (line = r.readLine()) != null; ) lines.add(line);
+        }
+        return lines;
+    }
+
+    private java.lang.Process tasksProcess(String... args) throws Exception {
         if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
             throw new IllegalStateException("no Shizuku");
         }
@@ -411,13 +487,25 @@ public class HomeActivity extends Activity {
         newProcess.setAccessible(true);
         String cmd = "CLASSPATH=" + getApplicationInfo().sourceDir + " app_process /system/bin "
                 + Tasks.class.getName() + " " + String.join(" ", args);
-        java.lang.Process p = (java.lang.Process) newProcess.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
-        List<String> lines = new ArrayList<>();
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-            for (String line; (line = r.readLine()) != null; ) lines.add(line);
+        return (java.lang.Process) newProcess.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+    }
+
+    /** The task's last frame, as the recents screen shows it; null without one. */
+    private Bitmap snapshot(int taskId) {
+        try (InputStream in = tasksProcess("snapshot", String.valueOf(taskId)).getInputStream()) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[65536];
+            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            byte[] b = out.toByteArray();
+            // Some GPU drivers log to stdout before the JPEG: start at its marker.
+            for (int i = 0; i + 2 < b.length; i++) {
+                if ((b[i] & 0xff) == 0xff && (b[i + 1] & 0xff) == 0xd8 && (b[i + 2] & 0xff) == 0xff) {
+                    return BitmapFactory.decodeByteArray(b, i, b.length - i);
+                }
+            }
+        } catch (Exception ignored) {
         }
-        p.waitFor();
-        return lines;
+        return null;
     }
 
     /** 2 rows x 4 icons; null = no usage access, show the hint instead. */
