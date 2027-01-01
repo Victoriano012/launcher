@@ -48,10 +48,10 @@ import android.window.OnBackInvokedDispatcher;
 
 import rikka.shizuku.Shizuku;
 
-import java.io.BufferedReader;
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
-import java.io.InputStreamReader;
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.text.Normalizer;
 import java.util.ArrayList;
@@ -93,6 +93,9 @@ public class HomeActivity extends Activity {
     }
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private java.lang.Process server; // Tasks, as the shell user; io thread only
+    private DataOutputStream toServer;
+    private DataInputStream fromServer;
     private final List<App> results = new ArrayList<>(); // rows of the search list
     private List<App> apps = new ArrayList<>();          // all launchable apps, sorted by name
     private boolean searching, bindAsked;
@@ -462,9 +465,9 @@ public class HomeActivity extends Activity {
     private Map<String, List<Integer>> recents() {
         Map<String, List<Integer>> tasks = new LinkedHashMap<>();
         try {
-            for (String line : shell("list")) {
+            for (String line : new String(ask("list")).split("\n")) {
                 String[] f = line.split(" ");
-                tasks.computeIfAbsent(f[1], k -> new ArrayList<>()).add(Integer.parseInt(f[0]));
+                if (f.length == 2) tasks.computeIfAbsent(f[1], k -> new ArrayList<>()).add(Integer.parseInt(f[0]));
             }
         } catch (Exception e) {
             return null;
@@ -472,45 +475,48 @@ public class HomeActivity extends Activity {
         return tasks;
     }
 
-    /**
-     * Runs {@link Tasks} as the shell user through Shizuku and returns its output lines. Throws when Shizuku is not
-     * running or not allowed. Shizuku 13 made newProcess private; it is still the simplest way to run a command.
-     */
-    private List<String> shell(String... args) throws Exception {
-        List<String> lines = new ArrayList<>();
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(tasksProcess(args).getInputStream()))) {
-            for (String line; (line = r.readLine()) != null; ) lines.add(line);
-        }
-        return lines;
-    }
-
-    private java.lang.Process tasksProcess(String... args) throws Exception {
-        if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-            throw new IllegalStateException("no Shizuku");
-        }
-        Method newProcess = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
-        newProcess.setAccessible(true);
-        String cmd = "CLASSPATH=" + getApplicationInfo().sourceDir + " app_process /system/bin "
-                + Tasks.class.getName() + " " + String.join(" ", args);
-        return (java.lang.Process) newProcess.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
-    }
-
     /** The task's last frame, as the recents screen shows it; null without one. */
     private Bitmap snapshot(int taskId) {
-        try (InputStream in = tasksProcess("snapshot", String.valueOf(taskId)).getInputStream()) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[65536];
-            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
-            byte[] b = out.toByteArray();
-            // Some GPU drivers log to stdout before the JPEG: start at its marker.
-            for (int i = 0; i + 2 < b.length; i++) {
-                if ((b[i] & 0xff) == 0xff && (b[i + 1] & 0xff) == 0xd8 && (b[i + 2] & 0xff) == 0xff) {
-                    return BitmapFactory.decodeByteArray(b, i, b.length - i);
-                }
-            }
-        } catch (Exception ignored) {
+        try {
+            byte[] jpeg = ask("snapshot " + taskId);
+            return BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+        } catch (Exception e) {
+            return null;
         }
-        return null;
+    }
+
+    /**
+     * Asks {@link Tasks}, kept running as the shell user through Shizuku (starting it takes a second), and returns
+     * its answer. Throws when Shizuku is not running or not allowed. Shizuku 13 made newProcess private; it is still
+     * the simplest way to run a command. Only on the io thread.
+     */
+    private byte[] ask(String command) throws Exception {
+        while (true) {
+            boolean fresh = server == null;
+            if (fresh) {
+                if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                    throw new IllegalStateException("no Shizuku");
+                }
+                Method newProcess = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
+                newProcess.setAccessible(true);
+                String cmd = "CLASSPATH=" + getApplicationInfo().sourceDir + " exec app_process /system/bin "
+                        + Tasks.class.getName() + " 2>/dev/null";
+                server = (java.lang.Process) newProcess.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+                toServer = new DataOutputStream(server.getOutputStream());
+                fromServer = new DataInputStream(new BufferedInputStream(server.getInputStream()));
+            }
+            try {
+                toServer.write((command + "\n").getBytes());
+                toServer.flush();
+                byte[] answer = new byte[fromServer.readInt()];
+                fromServer.readFully(answer);
+                return answer;
+            } catch (IOException e) { // it died (Shizuku restarted, say): start another, once
+                server.destroy();
+                server = null;
+                if (fresh) throw e;
+            }
+        }
     }
 
     /** 2 rows x 4 icons; null = no usage access, show the hint instead. */
@@ -554,7 +560,7 @@ public class HomeActivity extends Activity {
         for (int id : ids) args.append(' ').append(id);
         io.execute(() -> {
             try {
-                shell(args.toString());
+                ask(args.toString());
             } catch (Exception ignored) { // Shizuku stopped meanwhile: the next reload shows the truth
             }
         });
